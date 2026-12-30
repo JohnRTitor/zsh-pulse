@@ -20,7 +20,7 @@
 //!
 //! | what | attribute | the bytes zsh writes |
 //! |---|---|---|
-//! | a command the shell knows | `fg=green` | `ESC [ 3 2 m` |
+//! | a command the shell knows | `fg=cyan` | `ESC [ 3 6 m` |
 //! | a command the shell does not know | `fg=red,bold` | `ESC [ 1 m` `ESC [ 3 1 m` |
 //! | a command-line option (`-l`, `--amend`) | `fg=cyan` | `ESC [ 3 6 m` |
 //! | a word naming an existing directory | `fg=magenta,underline` | `ESC [ 4 m` `ESC [ 3 5 m` |
@@ -311,6 +311,7 @@ zmodload zsh/zpty 2>/dev/null || {
   print -u2 "the zsh/zpty module is not available in this zsh"
   exit 3
 }
+zmodload zsh/datetime 2>/dev/null || true
 
 typeset -g READY=$(<${SP_READY_FILE})
 typeset -g DONE=$(<${SP_DONE_FILE})
@@ -373,6 +374,11 @@ done
 # line matters -- a plugin that works on the first line and then goes quiet
 # looks exactly like one that works.
 typeset -i typed=0
+typeset -F t_type_start=0
+typeset -i typed_ms=-1
+if (( ready && $+EPOCHREALTIME )); then
+  t_type_start=$EPOCHREALTIME
+fi
 if (( ready )) && [[ -n $KEYS ]]; then
   # Paced key mode. The keys are separated by ASCII unit separator (0x1f),
   # not by newline: a key may itself be Enter.
@@ -453,8 +459,12 @@ while (( SECONDS < deadline )); do
   sleep 0.02
 done
 
+if (( $+EPOCHREALTIME && t_type_start > 0 )); then
+  typed_ms=$(( (EPOCHREALTIME - t_type_start) * 1000 ))
+fi
+
 print -rn -- "$CAP" > $OUT
-print -r -- "ready=$ready typed=$typed seen=$OCCURRENCES bytes=${#CAP}"
+print -r -- "ready=$ready typed=$typed seen=$OCCURRENCES bytes=${#CAP} typed_ms=$typed_ms"
 "#;
 
 /// One run of the harness.
@@ -510,6 +520,17 @@ impl Capture {
         String::from_utf8_lossy(&self.bytes)
             .escape_debug()
             .to_string()
+    }
+
+    /// Elapsed wall-clock time between prompt-ready (start of Phase 2 typing)
+    /// and matching the `DONE` marker, measured inside the PTY harness so
+    /// shell startup / `compinit` / `cargo` overhead is excluded.
+    fn typed_duration(&self) -> Option<Duration> {
+        self.status
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("typed_ms="))
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
     }
 
     /// The screen the shell drew.
@@ -671,6 +692,11 @@ impl Screen {
                     _ => {}
                 }
                 at = (end + 1).min(bytes.len());
+                continue;
+            }
+            if byte == 0x08 {
+                cursor = cursor.saturating_sub(1);
+                at += 1;
                 continue;
             }
             if byte >= 0x20 {
@@ -940,6 +966,7 @@ fn capture_full(
         .env("SP_OUT", &out)
         .env("SP_TIMEOUT", "10")
         .env("ZDOTDIR", &rc_dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("TERM", term)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1051,7 +1078,7 @@ fn the_typed_command_is_highlighted_on_the_terminal() {
     let Some(term) = colour_terminal() else {
         skip(
             "no terminal type with the standard xterm colour capabilities \
-             was found, so the bytes zsh writes for `fg=green` cannot be known \
+             was found, so the bytes zsh writes for `fg=cyan` cannot be known \
              in advance and asserting on them would be a guess.",
         );
         return;
@@ -1082,14 +1109,14 @@ fn the_typed_command_is_highlighted_on_the_terminal() {
         capture.dump()
     );
 
-    // The command word is `fg=green`: the shell knows `echo`, so the
-    // plugin paints it green.
+    // The command word is `fg=cyan`: the shell knows `echo`, so the
+    // plugin paints it cyan.
     assert!(
-        capture.contains(&term.palette.green),
-        "the green region of the command word never reached the terminal.\n\
+        capture.contains(&term.palette.cyan),
+        "the cyan region of the command word never reached the terminal.\n\
          expected the bytes {:?} somewhere in the terminal output.\n\
          harness: {}\ncaptured {} bytes:\n{}",
-        term.palette.green,
+        term.palette.cyan,
         capture.status,
         capture.bytes.len(),
         capture.dump()
@@ -1115,13 +1142,12 @@ fn the_typed_command_is_highlighted_on_the_terminal() {
     );
 
     // The highlight stops at the end of the command word: an ordinary
-    // argument is not styled, so the bytes in front of the argument cannot
-    // be the green sequence.
+    // argument is not styled, so the attributes in force at the argument
+    // must be the default ones.
     for at in drawn {
-        let before = &capture.bytes[at.saturating_sub(term.palette.green.len())..at];
-        assert_ne!(
-            before,
-            term.palette.green.as_slice(),
+        assert_eq!(
+            capture.attrs_at(at),
+            Some(Attrs::of(&term.palette.default_foreground)),
             "the argument {ARGUMENT} was drawn inside the highlighted region: \
              an ordinary argument must not be styled.\n{}",
             capture.dump()
@@ -1193,7 +1219,7 @@ fn the_highlighting_survives_a_second_command_line() {
     let Some(term) = colour_terminal() else {
         skip(
             "no terminal type with the standard xterm colour capabilities \
-             was found, so the bytes zsh writes for `fg=green` cannot be known \
+             was found, so the bytes zsh writes for `fg=cyan` cannot be known \
              in advance and asserting on them would be a guess.",
         );
         return;
@@ -1246,30 +1272,30 @@ fn the_highlighting_survives_a_second_command_line() {
     // first one proves the hook works, the second proves it still works
     // after the line was submitted and zsh emptied the display array.
     //
-    // The green of the first line is drawn before that line's argument;
-    // the green of the second line is drawn after it — between the two
+    // The cyan of the first line is drawn before that line's argument;
+    // the cyan of the second line is drawn after it — between the two
     // arguments there is only the output of the first `echo` and the
     // prompt of the second line, and neither of them is coloured.
-    let green = capture.screen_positions_with(Attrs::of(&term.palette.green));
+    let cyan = capture.screen_positions_with(Attrs::of(&term.palette.cyan));
     assert!(
-        !green.is_empty(),
-        "the command word was never highlighted in green.\n{}",
+        !cyan.is_empty(),
+        "the command word was never highlighted in cyan.\n{}",
         capture.dump()
     );
     let first_at = first[0];
     let second_at = second[0];
     assert!(
-        green.iter().any(|at| *at < first_at),
-        "the command word of the *first* line was never highlighted in green.\n\
+        cyan.iter().any(|at| *at < first_at),
+        "the command word of the *first* line was never highlighted in cyan.\n\
          harness: {}\ncaptured {} bytes:\n{}",
         capture.status,
         capture.bytes.len(),
         capture.dump()
     );
     assert!(
-        green.iter().any(|at| *at > first_at && *at < second_at),
+        cyan.iter().any(|at| *at > first_at && *at < second_at),
         "the command word of the *second* line was never highlighted in \
-         green: every green is outside the second line.\n\
+         cyan: every cyan is outside the second line.\n\
          harness: {}\ncaptured {} bytes:\n{}",
         capture.status,
         capture.bytes.len(),
@@ -1312,6 +1338,7 @@ fn the_highlighting_survives_tab_completion() {
         capture.dump()
     );
 
+    let first = capture.screen_occurrences(ARGUMENT.as_bytes());
     let second = capture.screen_occurrences(SECOND_ARGUMENT.as_bytes());
     assert!(
         !second.is_empty(),
@@ -1319,11 +1346,12 @@ fn the_highlighting_survives_tab_completion() {
         capture.dump()
     );
 
-    let green = capture.screen_positions_with(Attrs::of(&term.palette.green));
+    let cyan = capture.screen_positions_with(Attrs::of(&term.palette.cyan));
     let second_at = second[0];
+    let after_first = first.first().copied().unwrap_or(0);
     assert!(
-        green.iter().any(|at| *at < second_at),
-        "highlighting was killed after tab completion: no green command word drawn on the second line.\n{}",
+        cyan.iter().any(|at| *at > after_first && *at < second_at),
+        "highlighting was killed after tab completion: no cyan command word drawn on the second line.\n{}",
         capture.dump()
     );
 }
@@ -1402,7 +1430,7 @@ fn a_known_command_is_green_on_the_terminal() {
     let Some(term) = colour_terminal() else {
         skip(
             "no terminal type with the standard xterm colour capabilities \
-             was found, so the bytes zsh writes for `fg=green` cannot be known \
+             was found, so the bytes zsh writes for `fg=cyan` cannot be known \
              in advance and asserting on them would be a guess.",
         );
         return;
@@ -1433,34 +1461,34 @@ fn a_known_command_is_green_on_the_terminal() {
         capture.dump()
     );
 
-    // The green reached the terminal.
-    let green = capture.screen_positions_with(Attrs::of(&term.palette.green));
+    // The cyan reached the terminal.
+    let cyan = capture.screen_positions_with(Attrs::of(&term.palette.cyan));
     assert!(
-        !green.is_empty(),
-        "the command word was not painted green: the bytes {:?} never \
+        !cyan.is_empty(),
+        "the command word was not painted cyan: the bytes {:?} never \
          reached the terminal.\n\
          harness: {}\ncaptured {} bytes:\n{}",
-        term.palette.green,
+        term.palette.cyan,
         capture.status,
         capture.bytes.len(),
         capture.dump()
     );
 
-    // The *finished* word is the green one. Every red the plugin painted
+    // The *finished* word is the cyan one. Every red the plugin painted
     // belongs to a prefix the shell did not know yet, and those are drawn
     // first.
     let red = capture.screen_positions_with(Attrs::of(&term.palette.red_bold));
     let last_red = red.last().copied();
-    let last_green = *green.last().expect("the green was checked above");
+    let last_cyan = *cyan.last().expect("the cyan was checked above");
     assert!(
-        last_red.is_none_or(|last| last < last_green),
+        last_red.is_none_or(|last| last < last_cyan),
         "the command word was painted red although the shell knows `echo`: \
-         the last red is at offset {last_red:?} and the last green at offset \
-         {last_green}.\n{}",
+         the last red is at offset {last_red:?} and the last cyan at offset \
+         {last_cyan}.\n{}",
         capture.dump()
     );
 
-    // The green region was closed before the argument was drawn: the
+    // The cyan region was closed before the argument was drawn: the
     // attributes in force at the argument are the default ones.
     let drawn = capture.screen_occurrences(ARGUMENT.as_bytes());
     assert!(
@@ -1473,7 +1501,7 @@ fn a_known_command_is_green_on_the_terminal() {
         assert_eq!(
             capture.attrs_at(at),
             Some(Attrs::of(&term.palette.default_foreground)),
-            "the command word was still in green when the argument was \
+            "the command word was still in cyan when the argument was \
              drawn, so the region was never closed.\n{}",
             capture.dump()
         );
@@ -1537,15 +1565,15 @@ fn an_unknown_command_is_red_and_bold_on_the_terminal() {
         capture.dump()
     );
 
-    // No green at all: the shell does not know this word, so nothing may
-    // be painted green. This is the check that keeps the test honest — a
-    // plugin that painted every word green would fail here.
+    // No cyan at all: the shell does not know this word, so nothing may
+    // be painted cyan. This is the check that keeps the test honest — a
+    // plugin that painted every word cyan would fail here.
     assert!(
-        !capture.contains(&term.palette.green),
-        "the unknown command was painted green: the bytes {:?} are in the \
+        !capture.contains(&term.palette.cyan),
+        "the unknown command was painted cyan: the bytes {:?} are in the \
          terminal output, but the shell does not know `nosuchcommandxyz`.\n\
          harness: {}\ncaptured {} bytes:\n{}",
-        term.palette.green,
+        term.palette.cyan,
         capture.status,
         capture.bytes.len(),
         capture.dump()
@@ -1615,35 +1643,47 @@ fn an_option_is_highlighted_on_the_terminal() {
         capture.dump()
     );
 
-    // The cyan reached the terminal.
-    let cyan = capture.screen_positions_with(Attrs::of(&term.palette.cyan));
-    assert!(
-        !cyan.is_empty(),
-        "the option was not painted cyan: the bytes {:?} never reached the \
-         terminal.\nharness: {}\ncaptured {} bytes:\n{}",
-        term.palette.cyan,
-        capture.status,
-        capture.bytes.len(),
+    // Under the default patina theme, both `ls` (`Command`) and `--color`
+    // (`Option`) are cyan, separated by an unstyled space. Check each cell on
+    // the reconstructed screen so both regions and their boundary are verified.
+    let screen = capture.screen();
+    let line_pos = screen
+        .occurrences(b"ls --color")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| {
+            panic!(
+                "the line `ls --color` was never drawn on screen.\n\
+                 harness: {}\ncaptured {} bytes:\n{}",
+                capture.status,
+                capture.bytes.len(),
+                capture.dump()
+            )
+        });
+    let cyan_attrs = Attrs::of(&term.palette.cyan);
+    let default_attrs = Attrs::of(&term.palette.default_foreground);
+    for offset in 0..2 {
+        assert_eq!(
+            screen.attrs_at(line_pos + offset),
+            Some(cyan_attrs),
+            "the command word `ls` was not painted cyan at offset {offset}.\n{}",
+            capture.dump()
+        );
+    }
+    assert_eq!(
+        screen.attrs_at(line_pos + 2),
+        Some(default_attrs),
+        "the space between `ls` and `--color` must not be styled.\n{}",
         capture.dump()
     );
-
-    // The command word comes first on the line, so the option's cyan has
-    // to come after the command word's green.
-    let green = capture.screen_positions_with(Attrs::of(&term.palette.green));
-    assert!(
-        !green.is_empty(),
-        "the command word `ls` was not painted green, so the order of the \
-         two regions cannot be checked.\n{}",
-        capture.dump()
-    );
-    assert!(
-        green[0] < cyan[0],
-        "the option was painted before the command word: the first green is \
-         at offset {} and the first cyan at offset {}.\n{}",
-        green[0],
-        cyan[0],
-        capture.dump()
-    );
+    for offset in 3..10 {
+        assert_eq!(
+            screen.attrs_at(line_pos + offset),
+            Some(cyan_attrs),
+            "the option `--color` was not painted cyan at offset {offset}.\n{}",
+            capture.dump()
+        );
+    }
 
     // The option's region was closed before the argument was drawn: the
     // attributes in force at the argument are the default ones.
@@ -2154,7 +2194,7 @@ fn async_slow_completer_does_not_block_typing() {
 
     let rc = r#"
 _sp_slow() {
-  sleep 2
+  sleep 4
   local -a vals=(SLOWCAND01 SLOWCAND02)
   _describe 'slow' vals
 }
@@ -2162,6 +2202,8 @@ sp-slow() { print -r -- "RAN_SLOW=$*" }
 compdef _sp_slow sp-slow
 "#;
 
+    // Ensure the module is already built/installed before starting any timer.
+    let _ = install_module();
     let started = Instant::now();
     let capture = match capture_full(
         &Scenario {
@@ -2183,7 +2225,9 @@ compdef _sp_slow sp-slow
             return;
         }
     };
-    let elapsed = started.elapsed();
+    let elapsed = capture
+        .typed_duration()
+        .unwrap_or_else(|| started.elapsed());
 
     assert!(
         capture.contains(b"RAN_SLOW="),
@@ -2192,7 +2236,8 @@ compdef _sp_slow sp-slow
     );
     assert!(
         elapsed < Duration::from_secs(2),
-        "expected async preview not to block typing (elapsed: {elapsed:?})"
+        "expected async preview not to block typing (elapsed: {elapsed:?}, harness: {})",
+        capture.status
     );
 }
 

@@ -121,11 +121,11 @@ Executed on every redraw via `zle-line-pre-redraw`:
          │    Length ≥ 128 bytes: resume from token checkpoint, splice tail
          │
          ├─ Build and style spans:
-         │    Command known -> fg=green; unknown -> fg=red,bold
+         │    Command known -> fg=cyan; unknown -> fg=red,bold
          │    Literal word naming directory -> fg=magenta,underline
          │    Literal word naming file -> fg=magenta
          │    Option switch -> fg=cyan
-         │    Bracket / quote pairs -> bg=blue on hover; fg=red,bold on mismatch
+         │    Bracket / quote pairs -> fg=yellow,bold on hover; fg=red,bold on mismatch
          │
          ├─ If spans unchanged: return immediately (0 Zsh calls)
          │

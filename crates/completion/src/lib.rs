@@ -188,7 +188,9 @@ pub fn complete_filesystem(ctx: &CompletionContext) -> Vec<Candidate> {
         Err(_) => return Vec::new(),
     };
 
-    let mut matches = Vec::new();
+    let mut prefix_matches = Vec::new();
+    let mut fuzzy_matches = Vec::new();
+    let prefix_lower = (!file_prefix.is_empty()).then(|| file_prefix.to_ascii_lowercase());
     let max_scan = if file_prefix.is_empty() {
         MAX_UNFILTERED_DIR_SCAN
     } else {
@@ -196,7 +198,7 @@ pub fn complete_filesystem(ctx: &CompletionContext) -> Vec<Candidate> {
     };
 
     for (scanned, entry) in entries.enumerate() {
-        if scanned >= max_scan || matches.len() >= MAX_FS_MATCHES {
+        if scanned >= max_scan || prefix_matches.len() >= MAX_FS_MATCHES {
             break;
         }
 
@@ -226,11 +228,14 @@ pub fn complete_filesystem(ctx: &CompletionContext) -> Vec<Candidate> {
 
         let fuzzy_score = if is_prefix {
             None
+        } else if fuzzy_matches.len() >= MAX_FS_MATCHES {
+            continue;
         } else {
             ranking::fuzzy_match(
-                file_prefix.to_ascii_lowercase().as_bytes(),
+                prefix_lower.as_deref().unwrap_or("").as_bytes(),
                 name_str.as_bytes(),
             )
+            .filter(|&s| s > 0)
         };
 
         if !is_prefix && fuzzy_score.is_none() {
@@ -277,16 +282,27 @@ pub fn complete_filesystem(ctx: &CompletionContext) -> Vec<Candidate> {
                 }
         };
 
-        matches.push(Candidate {
+        let candidate = Candidate {
             value,
             display,
             description: desc.to_string(),
             kind,
             score,
-        });
+        };
+        if is_prefix {
+            prefix_matches.push(candidate);
+        } else {
+            fuzzy_matches.push(candidate);
+        }
     }
 
-    matches
+    if prefix_matches.len() < MAX_FS_MATCHES && !fuzzy_matches.is_empty() {
+        fuzzy_matches.sort_unstable_by_key(|c| std::cmp::Reverse(c.score));
+        let remaining = MAX_FS_MATCHES - prefix_matches.len();
+        prefix_matches.extend(fuzzy_matches.into_iter().take(remaining));
+    }
+
+    prefix_matches
 }
 
 /// Common shell builtins.
@@ -809,5 +825,93 @@ mod tests {
                 c.value
             );
         }
+    }
+
+    #[test]
+    fn fuzzy_hits_do_not_evict_prefix_matches() {
+        let dir = std::env::temp_dir().join(format!(
+            "zsh-pulse-fuzzy-bucket-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Create far more positive-scoring fuzzy-matching decoys than MAX_FS_MATCHES
+        // alongside one exact prefix match. Regardless of readdir order, the exact
+        // prefix match must not be crowded out by early fuzzy hits.
+        for i in 0..(MAX_FS_MATCHES + 40) {
+            let name = format!("x_foo_bar_{i:03}");
+            fs::write(dir.join(name), b"").expect("write decoy");
+        }
+        fs::write(dir.join("foobar_exact"), b"").expect("write exact prefix match");
+
+        let line = b"ls foobar";
+        let ctx = CompletionContext::new(line, line.len(), dir.clone(), PathBuf::from("/home"));
+        let candidates = complete_filesystem(&ctx);
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            candidates.iter().any(|c| c.display == "foobar_exact"),
+            "exact prefix match must survive >MAX_FS_MATCHES fuzzy decoys: {candidates:?}"
+        );
+        assert_eq!(candidates[0].display, "foobar_exact");
+        assert!(candidates.len() <= MAX_FS_MATCHES);
+    }
+
+    #[test]
+    fn fuzzy_rejects_non_positive_scores_and_keeps_abbreviations() {
+        let dir = std::env::temp_dir().join(format!(
+            "zsh-pulse-fuzzy-quality-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Long scattered hash-like name whose fuzzy_match score for "m3y7" is <= 0.
+        let noise = "m1xmhhsfq5sxqf0l6jldli39chyh7j5x-CVE-2026-66032.patch.drv";
+        assert!(
+            ranking::fuzzy_match(b"m3y7", noise.as_bytes()).is_some_and(|s| s <= 0),
+            "sanity check: noise filename should have non-positive fuzzy score"
+        );
+        fs::write(dir.join(noise), b"").expect("write noise file");
+        fs::write(dir.join("Cargo.toml"), b"").expect("write Cargo.toml");
+
+        let noise_line = b"ls m3y7";
+        let noise_ctx = CompletionContext::new(
+            noise_line,
+            noise_line.len(),
+            dir.clone(),
+            PathBuf::from("/home"),
+        );
+        let noise_candidates = complete_filesystem(&noise_ctx);
+        assert!(
+            noise_candidates.is_empty(),
+            "non-positive fuzzy noise must be filtered out: {noise_candidates:?}"
+        );
+
+        let abbr_line = b"ls ct";
+        let abbr_ctx = CompletionContext::new(
+            abbr_line,
+            abbr_line.len(),
+            dir.clone(),
+            PathBuf::from("/home"),
+        );
+        let abbr_candidates = complete_filesystem(&abbr_ctx);
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            abbr_candidates.iter().any(|c| c.display == "Cargo.toml"),
+            "useful fuzzy abbreviation ct -> Cargo.toml must still match: {abbr_candidates:?}"
+        );
     }
 }

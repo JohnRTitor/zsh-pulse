@@ -252,6 +252,11 @@ pub fn run_zsh(body: &str, env: &[(&str, &str)]) -> (bool, String) {
     );
     let mut cmd = Command::new("zsh");
     cmd.arg("-f").arg("-c").arg(&script);
+    // Isolate tests from the user's host subcommand cache (`$XDG_CACHE_HOME/zsh-pulse/subcommands.cache`)
+    // so async background loading in `boot_` cannot race with highlighting assertions or mutate host state.
+    if !env.iter().any(|(k, _)| *k == "XDG_CACHE_HOME") {
+        cmd.env("XDG_CACHE_HOME", mp.join("cache"));
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }

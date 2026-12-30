@@ -761,7 +761,16 @@ if (( has_autocomplete )); then
             TRY_BLOCK_ERROR=0
           fi
         }
-        (( _zpl_aborted )) && continue
+        if (( _zpl_aborted )); then
+          if [[ -r $req_file ]]; then
+            local next_gen=""
+            IFS= read -r -d '' next_gen < "$req_file" 2>/dev/null || true
+            if [[ $next_gen == <-> && $next_gen != $last_done_gen ]]; then
+              _zpl_have_pending=1
+            fi
+          fi
+          continue
+        fi
         (( _zpl_eof )) && break
         req=${req%$'\r'}
         [[ $req == QUIT ]] && break
@@ -1635,9 +1644,13 @@ if (( has_autocomplete )); then
   }
   _zsh_pulse_precmd_record() {
     local -i _rc=$?
-    if [[ -n ${_ZSH_PULSE_LAST_CMD-} ]] && (( $+builtins[zsh-pulse-complete] )); then
-      zsh-pulse-complete --record-history=$_rc 2>/dev/null || true
-      _ZSH_PULSE_LAST_CMD=""
+    if (( $+builtins[zsh-pulse-complete] )); then
+      if [[ -n ${_ZSH_PULSE_LAST_CMD-} ]]; then
+        zsh-pulse-complete --record-history=$_rc 2>/dev/null || true
+        _ZSH_PULSE_LAST_CMD=""
+      fi
+      # Persist any newly learned subcommands synchronously outside ZLE.
+      zsh-pulse-complete --flush-subcommands 2>/dev/null || true
     fi
   }
   autoload -Uz chpwd_recent_dirs cdr add-zsh-hook 2>/dev/null

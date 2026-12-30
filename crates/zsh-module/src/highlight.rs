@@ -313,19 +313,10 @@ impl Highlighter {
             ));
         }
 
-        if started.elapsed() > BUDGET {
-            // The line is too expensive to highlight right now. The cache
-            // has been updated, so the next keystroke will be cheap; this
-            // one is simply left unhighlighted rather than highlighted late.
-            //
-            // The highlights on screen describe the previous line, so they
-            // are cleared rather than left to lie about the current one.
-            if *debug_enabled() {
-                debug("highlighting exceeded the budget; skipping this redraw");
-            }
-            self.clear(api, publish);
-            return;
-        }
+        // `BUDGET` is enforced inside `build_spans` before each `stat_path`
+        // call so slow filesystems stop early. Once spans are already
+        // computed, publish them instead of wiping the line on a cold-start
+        // or scheduler-preemption spike.
 
         // Merge with whatever another plugin has published.
         //
@@ -704,6 +695,7 @@ fn collect_native_command_answers(
             continue;
         };
         if let Some(kind) = api.classify_command(cstr) {
+            #[allow(unused_mut)]
             let mut knowledge = match kind {
                 zsh_abi::NativeCmdKind::Known => CommandKnowledge::Known,
                 zsh_abi::NativeCmdKind::Unknown => CommandKnowledge::Unknown,

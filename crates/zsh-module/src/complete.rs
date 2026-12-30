@@ -58,6 +58,7 @@ pub unsafe extern "C" fn complete_builtin(
         let mut history_only = false;
         let mut paths_only = false;
         let mut refresh_history = false;
+        let mut flush_subcommands = false;
         let mut index_path = false;
         let mut cache_clear = false;
         let mut cache_narrow = false;
@@ -96,6 +97,8 @@ pub unsafe extern "C" fn complete_builtin(
                     paths_only = true;
                 } else if bytes == b"--refresh-history" {
                     refresh_history = true;
+                } else if bytes == b"--flush-subcommands" {
+                    flush_subcommands = true;
                 } else if bytes == b"--index-path" {
                     index_path = true;
                 } else if bytes == b"--cache-clear" {
@@ -145,6 +148,11 @@ pub unsafe extern "C" fn complete_builtin(
             return 0;
         }
 
+        if flush_subcommands {
+            engine().flush_subcommands();
+            return 0;
+        }
+
         if index_path {
             if let Some(path_env) = api.get_param_string(c"PATH") {
                 engine().ensure_command_index(path_env.as_bytes());
@@ -177,19 +185,13 @@ pub unsafe extern "C" fn complete_builtin(
                         completion::parse_command_and_parents(&ctx_buf, wrapper_refs)
                     {
                         let path_env = api.get_param_string(c"PATH").map(String::into_bytes);
-                        let mut learned = false;
                         for grp in &groups {
-                            if engine().learn_subcommands(
+                            engine().learn_subcommands(
                                 &cmd,
                                 &parents,
                                 grp,
                                 path_env.as_deref(),
-                            ) {
-                                learned = true;
-                            }
-                        }
-                        if learned {
-                            engine().save_subcommands_async();
+                            );
                         }
                     }
                 }
@@ -237,13 +239,14 @@ pub unsafe extern "C" fn complete_builtin(
             return 0;
         }
 
-        // Explicit history refresh (called from precmd/line-init, never on keystrokes).
+        // Explicit history refresh (called synchronously from precmd/line-init,
+        // never from keystrokes or background threads).
         if refresh_history {
             #[cfg(any(feature = "history", feature = "history-navigation"))]
             if let Some(hf) = histfile_arg {
-                engine().refresh_history_async(hf);
+                engine().ensure_history_loaded(&hf);
             } else if let Some(hf_str) = api.get_param_string(c"HISTFILE") {
-                engine().refresh_history_async(std::path::PathBuf::from(hf_str));
+                engine().ensure_history_loaded(std::path::Path::new(&hf_str));
             }
             return 0;
         }

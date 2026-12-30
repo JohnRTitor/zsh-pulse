@@ -86,8 +86,8 @@ pub fn attribute(style: StyleId) -> Option<&'static str> {
         StyleId::ReservedWord => Some("fg=blue"),
         StyleId::GlobalAlias => Some("bg=blue"),
         StyleId::Option => Some("fg=cyan"),
-        StyleId::Path => Some("underline"),
-        StyleId::PathToDir => Some("underline"),
+        StyleId::Path => Some("fg=magenta"),
+        StyleId::PathToDir => Some("fg=magenta,underline"),
         StyleId::Assignment => Some("fg=blue"),
         StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=green"),
         StyleId::Escape => Some("fg=yellow"),
@@ -464,7 +464,8 @@ mod tests {
         // Patina defaults (see /tmp/opencode/zsh-patina/themes/patina.toml):
         // callable-known cyan, callable-missing red, keyword/storage blue,
         // string green, escape yellow, comment #a0a0a0 (approximated),
-        // parameter/variable yellow, dynamic.path underline.
+        // parameter/variable yellow; paths follow fast-syntax-highlighting
+        // (file magenta, directory magenta+underline).
         assert_eq!(attribute(StyleId::Command), Some("fg=cyan"));
         assert_eq!(attribute(StyleId::UnknownCommand), Some("fg=red,bold"));
         assert_eq!(attribute(StyleId::ReservedWord), Some("fg=blue"));
@@ -475,8 +476,8 @@ mod tests {
         assert_eq!(attribute(StyleId::Escape), Some("fg=yellow"));
         assert_eq!(attribute(StyleId::Comment), Some("fg=white"));
         assert_eq!(attribute(StyleId::ParamExpansion), Some("fg=yellow"));
-        assert_eq!(attribute(StyleId::Path), Some("underline"));
-        assert_eq!(attribute(StyleId::PathToDir), Some("underline"));
+        assert_eq!(attribute(StyleId::Path), Some("fg=magenta"));
+        assert_eq!(attribute(StyleId::PathToDir), Some("fg=magenta,underline"));
         assert_eq!(attribute(StyleId::PairedBracket), Some("fg=yellow,bold"));
         assert_eq!(attribute(StyleId::BracketError), Some("fg=red,bold"));
         // Patina resets command substitution parens to terminal defaults.

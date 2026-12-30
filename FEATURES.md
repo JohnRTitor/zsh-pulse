@@ -57,7 +57,7 @@ This document provides the authoritative, complete catalog of all features imple
 - **Implementation**: [`crates/highlight/src/bracket.rs`](crates/highlight/src/bracket.rs)
 - **Features**:
   - **Matching Pairs**: Identifies paired delimiters: `()`, `{}`, `[]`, `""`, `''`.
-  - **Cursor Hover Highlighting**: Touching or resting immediately adjacent to either side of an open/close bracket or quote highlights both elements of the pair in `bg=blue` (or bold).
+  - **Cursor Hover Highlighting**: Touching or resting immediately adjacent to either side of an open/close bracket or quote highlights both elements of the pair in `fg=yellow,bold`.
   - **Syntax Error Highlighting**: Unclosed brackets, mismatched brackets (e.g. `(]`), and unclosed string quotes are instantly styled with error highlighting (`fg=red,bold`).
   - **Context Immunity**: Brackets inside comments (`# (foo)`) or double-quoted strings (`"hello (world)"`) are excluded from syntax errors and bracket pairing stacks. Nested command substitutions (`$(...)`, `${...}`) maintain independent nested stacks.
 

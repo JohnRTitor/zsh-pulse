@@ -1,6 +1,12 @@
 //! Engine state and line snapshots.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(
+    feature = "autocomplete",
+    feature = "history",
+    feature = "history-navigation"
+))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A monotonically increasing revision for the current editor line.
 ///
@@ -57,7 +63,11 @@ use std::path::Path;
     feature = "history-navigation"
 ))]
 use std::path::PathBuf;
-#[cfg(any(feature = "history", feature = "history-navigation"))]
+#[cfg(any(
+    feature = "autocomplete",
+    feature = "history",
+    feature = "history-navigation"
+))]
 use std::sync::RwLock;
 
 #[cfg(any(
@@ -254,51 +264,11 @@ impl EngineState {
         self.completion_calls.load(Ordering::Relaxed)
     }
 
-    /// Trigger background `$PATH` executable indexing on `zshpulse-wrk`
-    /// without blocking the interactive ZLE thread.
-    #[cfg(any(
-        feature = "autocomplete",
-        feature = "history",
-        feature = "history-navigation"
-    ))]
-    pub fn warm_command_index_async(
-        &'static self,
-        path_env: Vec<u8>,
-    ) -> bool {
-        {
-            let guard = self.cmd_index.read().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|idx| idx.matches_path(&path_env)) {
-                return true;
-            }
-        }
-        if let Some(worker) = crate::worker::shared() {
-            worker.submit_bg(Box::new(move || {
-                let built = CommandIndex::from_path_env(&path_env);
-                self.set_command_index(built);
-            }))
-        } else {
-            self.ensure_command_index(&path_env);
-            false
-        }
-    }
-
-    /// Refresh history in the background on `zshpulse-wrk` without blocking ZLE.
-    #[cfg(any(feature = "history", feature = "history-navigation"))]
-    pub fn refresh_history_async(&'static self, path: std::path::PathBuf) {
-        if let Some(worker) = crate::worker::shared() {
-            worker.submit_bg(Box::new(move || {
-                self.ensure_history_loaded(&path);
-            }));
-        } else {
-            self.ensure_history_loaded(&path);
-        }
-    }
-
     /// Load history at most once without touching the filesystem on subsequent calls.
     ///
     /// Intended for the keystroke hot path: after the first attempt, this is a
     /// single relaxed/acquire atomic load (no `RwLock::write`, no `stat(2)`).
-    /// Use [`Self::refresh_history`] from `precmd` / line-init to pick up new entries.
+    /// Use [`Self::ensure_history_loaded`] from `precmd` / line-init to pick up new entries.
     #[cfg(any(feature = "history", feature = "history-navigation"))]
     pub fn ensure_history_loaded_once(&self, path: impl FnOnce() -> Option<std::path::PathBuf>) {
         if self.history_load_attempted.load(Ordering::Acquire) {
@@ -453,34 +423,33 @@ impl EngineState {
         changed
     }
 
-    /// Load the persisted subcommand cache asynchronously on `zshpulse-wrk`.
+    /// Load the persisted subcommand cache synchronously on the main thread.
+    ///
+    /// Kept off `zshpulse-wrk` so the background thread never opens file
+    /// descriptors while Zsh's `movefd(0/1/2)` is temporarily closing stdio
+    /// FDs during redirections.
     #[cfg(any(
         feature = "autocomplete",
         feature = "history",
         feature = "history-navigation"
     ))]
-    pub fn load_subcommands_async(&'static self) -> bool {
+    pub fn load_subcommands(&self) {
         let Some(cache_path) = SubcommandRegistry::default_cache_path() else {
-            return false;
+            return;
         };
-        if let Some(worker) = crate::worker::shared() {
-            worker.submit_bg(Box::new(move || {
-                let loaded = SubcommandRegistry::load_from_file(&cache_path);
-                if !loaded.is_empty() {
-                    let mut guard = self.subcommands.write().unwrap_or_else(|e| e.into_inner());
-                    let reg = guard.get_or_insert_with(SubcommandRegistry::new);
-                    if reg.is_empty() {
-                        *reg = loaded;
-                    }
-                    self.subcommands_nonempty.store(true, Ordering::Release);
-                }
-            }))
-        } else {
-            false
+        let loaded = SubcommandRegistry::load_from_file(&cache_path);
+        if !loaded.is_empty() {
+            let mut guard = self.subcommands.write().unwrap_or_else(|e| e.into_inner());
+            let reg = guard.get_or_insert_with(SubcommandRegistry::new);
+            if reg.is_empty() {
+                *reg = loaded;
+            }
+            self.subcommands_nonempty.store(true, Ordering::Release);
         }
     }
 
-    /// Persist the subcommand registry synchronously if dirty (used during clean module unload).
+    /// Persist the subcommand registry synchronously if dirty (called from
+    /// `precmd` and clean module unload, never from `zshpulse-wrk`).
     #[cfg(any(
         feature = "autocomplete",
         feature = "history",
@@ -495,28 +464,6 @@ impl EngineState {
             if reg.is_dirty() {
                 let _ = reg.save_to_file(&cache_path);
             }
-        }
-    }
-
-    /// Persist the subcommand registry asynchronously on `zshpulse-wrk` if dirty.
-    #[cfg(any(
-        feature = "autocomplete",
-        feature = "history",
-        feature = "history-navigation"
-    ))]
-    pub fn save_subcommands_async(&'static self) {
-        let Some(cache_path) = SubcommandRegistry::default_cache_path() else {
-            return;
-        };
-        if let Some(worker) = crate::worker::shared() {
-            worker.submit_bg(Box::new(move || {
-                let mut guard = self.subcommands.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(reg) = guard.as_mut() {
-                    if reg.is_dirty() {
-                        let _ = reg.save_to_file(&cache_path);
-                    }
-                }
-            }));
         }
     }
 

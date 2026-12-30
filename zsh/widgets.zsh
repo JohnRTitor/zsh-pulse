@@ -371,7 +371,7 @@ zsh-pulse-highlight-known() {
        (( ${+functions[(e)$word]} )) ||
        (( ${+builtins[(e)$word]} )) ||
        (( ${+commands[(e)$word]} )) ||
-       (( ${+saliases[(e)${word##*.}]} )); then
+       { [[ $word == *.* ]] && (( ${+saliases[(e)${word##*.}]} )); }; then
     kind=1
   fi
 

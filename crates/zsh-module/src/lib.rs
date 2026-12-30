@@ -456,39 +456,35 @@ pub unsafe extern "C" fn setup_(_m: Module) -> std::ffi::c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boot_(_m: Module) -> std::ffi::c_int {
     guard(0, || {
-        #[cfg(any(
-            feature = "autocomplete",
-            feature = "history",
-            feature = "history-navigation"
-        ))]
+        // Keep `zshpulse-wrk` strictly FD-free: Zsh's `movefd(0/1/2)`
+        // temporarily closes stdio FDs during redirections, so any `open()` /
+        // `opendir()` on a background thread can collide with Zsh's `dup2`
+        // and cause lost reads or Rust IO-safety aborts. Run the one-time
+        // startup disk loads synchronously on the main thread instead.
         #[cfg(any(
             feature = "autocomplete",
             feature = "history",
             feature = "history-navigation"
         ))]
         {
-            let _ = engine().load_subcommands_async();
-        }
-        if let Some(path_os) = std::env::var_os("PATH") {
-            use std::os::unix::ffi::OsStrExt as _;
-            let queued = engine().warm_command_index_async(path_os.as_bytes().to_vec());
-            if queued {
-                debug("worker ready: background PATH index queued");
-            } else {
-                debug("worker unavailable; continuing single-threaded");
+            engine().load_subcommands();
+            if let Some(path_os) = std::env::var_os("PATH") {
+                use std::os::unix::ffi::OsStrExt as _;
+                engine().ensure_command_index(path_os.as_bytes());
             }
-        } else if let Some(w) = engine::worker::shared() {
-            let _ = w;
-            debug("worker ready");
-        } else {
-            debug("worker unavailable; continuing single-threaded");
         }
-        #[cfg(not(any(
-            feature = "autocomplete",
-            feature = "history",
-            feature = "history-navigation"
-        )))]
-        if engine::worker::shared().is_none() {
+        if let Some(w) = engine::worker::shared() {
+            if let Ok(reply) = w.submit(
+                0,
+                b"zsh-pulse-probe".to_vec(),
+                std::time::Duration::from_millis(200),
+            ) {
+                debug(&format!(
+                    "worker ready: rev={} checksum={}",
+                    reply.revision, reply.checksum
+                ));
+            }
+        } else {
             debug("worker unavailable; continuing single-threaded");
         }
         0

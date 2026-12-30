@@ -386,7 +386,7 @@ fn the_highlighter_fills_region_highlight() {
     // The assertion is on the *whole* array, so a duplicate or a missing
     // region would fail it.
     assert!(
-        out.contains("REGIONS=<0 4 fg=green memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 4 fg=cyan memo=zsh-pulse>"),
         "unexpected regions: {out}"
     );
     // `hi` is an ordinary argument: it is not highlighted at all.
@@ -421,8 +421,8 @@ fn the_highlighter_reports_character_offsets_not_byte_offsets() {
     // would report 8.
     assert!(
         out.contains(
-            "REGIONS=<0 4 fg=green memo=zsh-pulse,7 8 fg=red memo=zsh-pulse,\
-             9 13 fg=green memo=zsh-pulse>"
+            "REGIONS=<0 4 fg=cyan memo=zsh-pulse,7 8 fg=red memo=zsh-pulse,\
+             9 13 fg=cyan memo=zsh-pulse>"
         ),
         "the offsets must be characters, not bytes: {out}"
     );
@@ -525,7 +525,7 @@ fn a_changed_line_is_pushed_again() {
     );
     assert!(ok, "zsh exited badly: {out}");
     assert!(
-        out.contains("REGIONS=SENTINEL,0 4 fg=green memo=zsh-pulse"),
+        out.contains("REGIONS=SENTINEL,0 4 fg=cyan memo=zsh-pulse"),
         "a changed line must be pushed again, keeping what another plugin \
          had: {out}"
     );
@@ -554,7 +554,7 @@ fn a_line_that_cannot_be_parsed_is_left_unhighlighted() {
     assert!(ok, "zsh exited badly: {out}");
     assert!(out.contains("SURVIVED"), "the shell did not finish: {out}");
     assert!(
-        !out.contains("fg=green") && !out.contains("fg=red"),
+        !out.contains("fg=cyan") && !out.contains("fg=red"),
         "an unparseable line must not keep the old highlights: {out}"
     );
 }
@@ -747,7 +747,7 @@ fn another_plugins_entries_survive_our_publish() {
     );
     assert!(ok, "zsh exited badly: {out}");
     assert!(
-        out.contains("REGIONS=<SENTINEL,0 4 fg=green memo=zsh-pulse>"),
+        out.contains("REGIONS=<SENTINEL,0 4 fg=cyan memo=zsh-pulse>"),
         "another plugin's entry must survive our publish: {out}"
     );
 }
@@ -771,7 +771,7 @@ fn our_own_previous_entries_are_replaced_not_accumulated() {
     );
     assert!(ok, "zsh exited badly: {out}");
     assert!(
-        out.contains("REGIONS=<0 5 fg=green memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 5 fg=cyan memo=zsh-pulse>"),
         "only our latest entry must be published: {out}"
     );
 }
@@ -904,8 +904,8 @@ fn a_command_the_shell_knows_is_green() {
     require_zsh!();
     let out = regions_for("ls");
     assert!(
-        out.contains("REGIONS=<0 2 fg=green memo=zsh-pulse>"),
-        "a command the shell knows must be green: {out}"
+        out.contains("REGIONS=<0 2 fg=cyan memo=zsh-pulse>"),
+        "a command the shell knows must be cyan: {out}"
     );
 }
 
@@ -931,7 +931,7 @@ fn the_shells_own_tables_decide_what_the_shell_knows() {
              typeset -ga region_highlight\n\
              region_highlight=()\n\
              WIDGET=test-widget\n\
-             for w in sp-alias sp-galias sp-function sp-suffix if; do\n\
+             for w in sp-alias sp-galias sp-function file.sp-suffix if; do\n\
                  BUFFER=$w\n\
                  CURSOR=1\n\
                  region_highlight=()\n\
@@ -944,11 +944,11 @@ fn the_shells_own_tables_decide_what_the_shell_knows() {
     );
     assert!(ok, "zsh exited badly: {out}");
     let cases = [
-        ("sp-alias", "fg=green"),
+        ("sp-alias", "fg=cyan"),
         ("sp-galias", "bg=blue"),
-        ("sp-function", "fg=green"),
-        ("sp-suffix", "fg=green"),
-        ("if", "fg=yellow"),
+        ("sp-function", "fg=cyan"),
+        ("file.sp-suffix", "fg=cyan"),
+        ("if", "fg=blue"),
     ];
     for (word, attr) in cases {
         let expected = format!(
@@ -996,21 +996,21 @@ fn the_command_words_of_a_line_are_found_the_way_the_shell_finds_them() {
     for (line, expected) in cases {
         let out = regions_for(line);
         for word in *expected {
-            let green = "fg=green memo=zsh-pulse";
+            let cyan = "fg=cyan memo=zsh-pulse";
             assert!(
-                out.contains(green),
+                out.contains(cyan),
                 "`{word}` of `{line}` is a command the shell knows, so it \
-                 must be green: {out}"
+                 must be cyan: {out}"
             );
         }
-        // Every command word is answered: the number of green regions is
+        // Every command word is answered: the number of cyan regions is
         // the number of command words.
-        let greens = out.matches("fg=green").count();
+        let cyans = out.matches("fg=cyan").count();
         assert_eq!(
-            greens,
+            cyans,
             expected.len(),
             "`{line}` has the command words {expected:?}, so it must have \
-             that many green regions: {out}"
+             that many cyan regions: {out}"
         );
     }
 }
@@ -1029,6 +1029,7 @@ fn a_command_the_shell_cannot_be_asked_about_is_left_alone() {
     let (ok, out) = run_zsh(
         &format!(
             "source {widgets}\n\
+             _ZSH_PULSE_HAS_NATIVE_CMD=0\n\
              zsh-pulse-highlight-can-ask() {{ return 1 }}\n\
              typeset -ga region_highlight\n\
              region_highlight=()\n\
@@ -1043,7 +1044,7 @@ fn a_command_the_shell_cannot_be_asked_about_is_left_alone() {
     );
     assert!(ok, "zsh exited badly: {out}");
     assert!(
-        !out.contains("fg=red") && !out.contains("fg=green"),
+        !out.contains("fg=red") && !out.contains("fg=cyan"),
         "a command word the shell could not be asked about must be left \
          alone: {out}"
     );
@@ -1066,8 +1067,8 @@ fn a_builtin_is_green() {
     // there is no such file anywhere.
     let out = regions_for("echo");
     assert!(
-        out.contains("REGIONS=<0 4 fg=green memo=zsh-pulse>"),
-        "a builtin must be green: {out}"
+        out.contains("REGIONS=<0 4 fg=cyan memo=zsh-pulse>"),
+        "a builtin must be cyan: {out}"
     );
 }
 
@@ -1078,7 +1079,7 @@ fn a_leading_assignment_does_not_hide_the_command() {
     // is not an assignment.
     let out = regions_for("FOO=bar ls");
     assert!(
-        out.contains("REGIONS=<0 7 fg=yellow memo=zsh-pulse,8 10 fg=green memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 7 fg=blue memo=zsh-pulse,8 10 fg=cyan memo=zsh-pulse>"),
         "the command word is the first word that is not an assignment: {out}"
     );
 }
@@ -1089,7 +1090,7 @@ fn a_leading_assignment_does_not_hide_an_unknown_command() {
     let out = regions_for("FOO=bar definitelynotacommand");
     assert!(
         out.contains(
-            "REGIONS=<0 7 fg=yellow memo=zsh-pulse,\
+            "REGIONS=<0 7 fg=blue memo=zsh-pulse,\
              8 29 fg=red,bold memo=zsh-pulse>"
         ),
         "the command word is the first word that is not an assignment: {out}"
@@ -1109,9 +1110,9 @@ fn an_answer_about_another_word_is_not_applied() {
         "the wrong word must never be coloured red: {out}"
     );
     // An answer about another word is no answer at all: the command word
-    // is left alone rather than painted green.
+    // is left alone rather than painted cyan.
     assert!(
-        !out.contains("fg=green"),
+        !out.contains("fg=cyan"),
         "a command word without an answer must be left alone: {out}"
     );
 }
@@ -1135,7 +1136,7 @@ fn the_arguments_are_not_coloured_as_commands() {
     // must not be coloured like one.
     let out = regions_for("echo ls");
     assert!(
-        out.contains("REGIONS=<0 4 fg=green memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 4 fg=cyan memo=zsh-pulse>"),
         "only the command word may be a command: {out}"
     );
 }
@@ -1148,11 +1149,11 @@ fn a_command_word_without_an_answer_is_left_alone() {
     // here, where the module is called on its own — the command word is
     // left exactly as the user typed it.
     //
-    // Painting it green would be a lie: green means "the shell knows this
+    // Painting it cyan would be a lie: cyan means "the shell knows this
     // command", and nobody said so.
     let out = regions_with_answer("ls", "");
     assert!(
-        !out.contains("fg=green") && !out.contains("fg=red"),
+        !out.contains("fg=cyan") && !out.contains("fg=red"),
         "a command word without an answer must not be coloured: {out}"
     );
 }
@@ -1167,12 +1168,12 @@ fn every_command_word_of_a_pipeline_is_coloured() {
     // The argument `x` is not a command and must not be coloured.
     let out = regions_for("ls | grep x");
     assert!(
-        out.contains("0 2 fg=green memo=zsh-pulse"),
-        "the first command of the pipeline must be green: {out}"
+        out.contains("0 2 fg=cyan memo=zsh-pulse"),
+        "the first command of the pipeline must be cyan: {out}"
     );
     assert!(
-        out.contains("5 9 fg=green memo=zsh-pulse"),
-        "the second command of the pipeline must be green too: {out}"
+        out.contains("5 9 fg=cyan memo=zsh-pulse"),
+        "the second command of the pipeline must be cyan too: {out}"
     );
     assert!(
         !out.contains("10 11"),
@@ -1187,12 +1188,12 @@ fn an_unknown_command_of_a_pipeline_is_red() {
     // is red, wherever it stands in the line.
     //
     // This is the case that used to be wrong: the second command word had
-    // no answer and fell back to the lexer's own style, which is green —
+    // no answer and fell back to the lexer's own style, which is cyan —
     // so an unknown command in a pipeline looked like one the shell knew.
     let out = regions_for("ls | definitelynotacommand");
     assert!(
-        out.contains("0 2 fg=green memo=zsh-pulse"),
-        "the first command of the pipeline must be green: {out}"
+        out.contains("0 2 fg=cyan memo=zsh-pulse"),
+        "the first command of the pipeline must be cyan: {out}"
     );
     assert!(
         out.contains("5 26 fg=red,bold memo=zsh-pulse"),
@@ -1207,7 +1208,7 @@ fn a_redirection_does_not_hide_the_command() {
     // command, and the command word is still the command word.
     let out = regions_for("echo > out.txt");
     assert!(
-        out.contains("0 4 fg=green memo=zsh-pulse"),
+        out.contains("0 4 fg=cyan memo=zsh-pulse"),
         "a redirection must not hide the command word: {out}"
     );
 }
@@ -1219,7 +1220,7 @@ fn a_file_descriptor_duplication_does_not_hide_the_command() {
     // number it duplicates must not be mistaken for the command word.
     let out = regions_for("echo 2>&1");
     assert!(
-        out.contains("REGIONS=<0 4 fg=green memo=zsh-pulse,5 8 fg=red memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 4 fg=cyan memo=zsh-pulse,5 8 fg=red memo=zsh-pulse>"),
         "a file-descriptor duplication must not hide the command word, and \\
          the number it duplicates must not be coloured: {out}"
     );
@@ -1244,7 +1245,7 @@ fn an_option_is_cyan() {
     require_zsh!();
     let out = regions_for("git commit --amend");
     assert!(
-        out.contains("REGIONS=<0 3 fg=green memo=zsh-pulse,11 18 fg=cyan memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 3 fg=cyan memo=zsh-pulse,11 18 fg=cyan memo=zsh-pulse>"),
         "an option must be cyan: {out}"
     );
 }
@@ -1293,7 +1294,7 @@ fn an_existing_file_is_magenta() {
     let out = regions_for(&format!("cat {path}"));
     // The path starts after `cat ` and is as long as it is.
     let expected = format!(
-        "REGIONS=<0 3 fg=green memo=zsh-pulse,4 {} fg=magenta memo=zsh-pulse>",
+        "REGIONS=<0 3 fg=cyan memo=zsh-pulse,4 {} fg=magenta memo=zsh-pulse>",
         4 + path.len()
     );
     assert!(
@@ -1309,7 +1310,7 @@ fn an_existing_directory_is_magenta_and_underlined() {
     let path = dir.display().to_string();
     let out = regions_for(&format!("cat {path}"));
     let expected = format!(
-        "REGIONS=<0 3 fg=green memo=zsh-pulse,\
+        "REGIONS=<0 3 fg=cyan memo=zsh-pulse,\
          4 {} fg=magenta,underline memo=zsh-pulse>",
         4 + path.len()
     );
@@ -1326,7 +1327,7 @@ fn a_word_that_does_not_exist_is_not_a_path() {
     // nothing there, so it keeps its ordinary style.
     let out = regions_for("cat ./no-such-file-here");
     assert!(
-        out.contains("REGIONS=<0 3 fg=green memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 3 fg=cyan memo=zsh-pulse>"),
         "a word that does not exist must not be highlighted: {out}"
     );
 }
@@ -1346,7 +1347,7 @@ fn a_tilde_is_the_home_directory() {
     let out = regions_for("cat ~");
     assert!(
         out.contains(
-            "REGIONS=<0 3 fg=green memo=zsh-pulse,\
+            "REGIONS=<0 3 fg=cyan memo=zsh-pulse,\
              4 5 fg=magenta,underline memo=zsh-pulse>"
         ),
         "a tilde is the home directory, which is a directory: {out}"
@@ -1361,12 +1362,12 @@ fn the_command_inside_a_substitution_is_coloured() {
     // the whole `$(cmd)`.
     let out = regions_for("echo $(ls)");
     assert!(
-        out.contains("0 4 fg=green memo=zsh-pulse"),
-        "the outer command must be green: {out}"
+        out.contains("0 4 fg=cyan memo=zsh-pulse"),
+        "the outer command must be cyan: {out}"
     );
     assert!(
-        out.contains("7 9 fg=green memo=zsh-pulse"),
-        "the command inside the substitution must be green too: {out}"
+        out.contains("7 9 fg=cyan memo=zsh-pulse"),
+        "the command inside the substitution must be cyan too: {out}"
     );
 }
 
@@ -1378,7 +1379,7 @@ fn an_argument_that_names_nothing_is_not_highlighted() {
     // user typed it.
     let out = regions_for("echo hi");
     assert!(
-        out.contains("REGIONS=<0 4 fg=green memo=zsh-pulse>"),
+        out.contains("REGIONS=<0 4 fg=cyan memo=zsh-pulse>"),
         "an argument that names nothing must not be highlighted: {out}"
     );
 }
@@ -1436,7 +1437,7 @@ fn an_append_assignment_does_not_hide_the_command() {
     // would never be coloured.
     let out = regions_for("FOO+=bar ls");
     assert!(
-        out.contains("9 11 fg=green memo=zsh-pulse"),
+        out.contains("9 11 fg=cyan memo=zsh-pulse"),
         "an append assignment must not hide the command word: {out}"
     );
 }
@@ -1510,18 +1511,38 @@ fn complete_builtin_on_large_dir_does_not_hang() {
     if !store.is_dir() {
         return;
     }
-    let start = std::time::Instant::now();
-    let (ok, out) = run_zsh(
-        "BUFFER='ls /nix/store/m3y7' CURSOR=18 zsh-pulse-complete; print -rl -- \"${_zsh_pulse_matches[@]}\"",
-        &[],
+    let mut prefix = String::new();
+    if let Ok(rd) = std::fs::read_dir(store) {
+        for entry in rd.flatten().take(16) {
+            if let Some(s) = entry.file_name().to_str() {
+                if s.len() >= 4 && !s.starts_with('.') {
+                    prefix = s[..4].to_string();
+                    break;
+                }
+            }
+        }
+    }
+    if prefix.is_empty() {
+        return;
+    }
+    let cursor = "ls /nix/store/".len() + prefix.len();
+    let script = format!(
+        "BUFFER='ls /nix/store/{prefix}' CURSOR={cursor} zsh-pulse-complete; \
+         print -rl -- \"${{_zsh_pulse_matches[@]}}\""
     );
+    let start = std::time::Instant::now();
+    let (ok, out) = run_zsh(&script, &[]);
     let elapsed = start.elapsed();
     assert!(ok, "zsh exited badly: {out}");
     assert!(
         elapsed < std::time::Duration::from_millis(500),
         "completion took too long: {elapsed:?}"
     );
-    assert!(out.contains("m3y7"), "expected /nix/store match: {out}");
+    let expected_prefix = format!("/nix/store/{prefix}");
+    assert!(
+        out.lines().any(|line| line.starts_with(&expected_prefix)),
+        "expected /nix/store/{prefix} prefix match: {out}"
+    );
 }
 
 #[test]
@@ -1549,12 +1570,12 @@ fn paired_brackets_highlighted_when_cursor_touches() {
     require_zsh!();
     let out = regions_for_with_cursor("echo (foo)", 10);
     assert!(
-        out.contains("5 6 bg=blue memo=zsh-pulse"),
-        "open bracket must be paired blue: {out}"
+        out.contains("5 6 fg=yellow,bold memo=zsh-pulse"),
+        "open bracket must be paired yellow+bold: {out}"
     );
     assert!(
-        out.contains("9 10 bg=blue memo=zsh-pulse"),
-        "close bracket must be paired blue: {out}"
+        out.contains("9 10 fg=yellow,bold memo=zsh-pulse"),
+        "close bracket must be paired yellow+bold: {out}"
     );
 }
 
