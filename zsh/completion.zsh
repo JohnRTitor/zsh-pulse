@@ -133,10 +133,15 @@ if (( has_autocomplete )); then
 
   # Async capability check: requires both zsh/zpty and zsh/system.
   typeset -gi _ZSH_PULSE_TA_HAS_ASYNC=0
+  typeset -gi _ZSH_PULSE_TA_HAS_ZF=0
   if (( _ZSH_PULSE_TYPEAHEAD_ASYNC )); then
     if zmodload zsh/zpty 2>/dev/null && zmodload zsh/system 2>/dev/null; then
       _ZSH_PULSE_TA_HAS_ASYNC=1
       zmodload zsh/zselect 2>/dev/null || true
+      # Load builtin file ops (zf_mv, zf_rm, zf_mkdir) to eliminate forks on keystrokes.
+      if zmodload -F zsh/files b:zf_mv b:zf_rm b:zf_mkdir 2>/dev/null; then
+        _ZSH_PULSE_TA_HAS_ZF=1
+      fi
     fi
   fi
 
@@ -383,19 +388,13 @@ if (( has_autocomplete )); then
       return
     fi
 
-    local -i _old_total_lines=$compstate[list_lines]
-
-    # +: keep all occurrences; otherwise only the last one is kept.
+    # Zero-fork line-count estimate via `compadd -O` (never spawns `$(...)` subshells).
+    # Extract `-X`/`-x` heading options and `-d`/`-ld` display option without adding matches.
     zparseopts -a _xopts_ -D -E -- X+: x+:
-
+    local -i _new_heading_lines_=0
     if (( $#_xopts_ )); then
-      # Use only the first one: subsequent `-X`/`-x` options are ignored
-      # by `compadd` anyway.
       local original="$_xopts_[2]"
       local formatted="${(%g:ce:)original}"
-
-      # Trim the text to one line and omit ANSI sequences: command
-      # substitution would otherwise choke on them.
       local ansi_start=${(M)formatted##($'\C-[['[;[:digit:]]#m)#}
       local ansi_end=${(M)formatted%%($'\C-[['[;[:digit:]]#m)#}
       local text=${${formatted#$ansi_start}%$ansi_end}
@@ -403,39 +402,55 @@ if (( has_autocomplete )); then
         "$_xopts_[1]"
         "${(mr:COLUMNS-1:)text%%[[:space:]]#}"
       )
-    fi
-
-    local -i _total_new_lines_="$(
-      builtin compadd "$_xopts_[@]" "$@"
-      print -nr -- $(( $compstate[list_lines] - _old_total_lines ))
-    )"
-
-    if (( $#_xopts_ )); then
       _xopts_[2]="${original/$text/$_xopts_[-1]}"
+      _new_heading_lines_=1
     fi
-
-    # Everything fits.
-    if (( _total_new_lines_ + $compstate[list_lines] <= _ZSH_PULSE_MAX_LINES )); then
-      builtin compadd "$_xopts_[@]" "$@"
-      local -i _ret_=$?
-      _zsh_pulse_ta_record_compadd "$_xopts_[@]" "$@"
-      return _ret_
-    fi
-
-    local -i _new_completion_lines_="$(
-      builtin compadd "$@"
-      print -nr -- $(( $compstate[list_lines] - _old_total_lines ))
-    )"
 
     local -a _dopt_=()
     zparseopts -a _dopt_ -D -E -- d: ld:
-
     _displ_name_=$_dopt_[2]
 
-    # Collect all matching completions and their display strings (if any).
     local -a _Dopt_=()
     [[ -n $_displ_name_ ]] && _Dopt_=( -D $_displ_name_ )
     builtin compadd -O _matches_ $_Dopt_ "$@"
+    local -i _nmatches_=$#_matches_
+
+    if (( _nmatches_ == 0 )); then
+      return 1
+    fi
+
+    # Estimate column count and rendered lines purely in Zsh arithmetic (0 forks).
+    local -i _cols_avail=$(( COLUMNS > 4 ? COLUMNS : 80 ))
+    local -i _max_len=1
+    local _it
+    local -a _sample
+    if [[ -n $_displ_name_ ]]; then
+      _sample=( "${(@PA)_displ_name_}" )
+    else
+      _sample=( "${_matches_[@]}" )
+    fi
+    local -i _sc=0
+    for _it in "${_sample[@]}"; do
+      (( ${#_it} > _max_len )) && _max_len=${#_it}
+      (( ++_sc >= 64 )) && break
+    done
+    local -i _col_w=$(( _max_len + 2 ))
+    local -i _nmatches_per_line_=$(( _cols_avail / _col_w ))
+    (( _nmatches_per_line_ < 1 )) && _nmatches_per_line_=1
+    if [[ -n $_displ_name_ && $_dopt_[1] == -ld ]]; then
+      _nmatches_per_line_=1
+    fi
+
+    local -i _new_completion_lines_=$(( (_nmatches_ + _nmatches_per_line_ - 1) / _nmatches_per_line_ ))
+    local -i _total_new_lines_=$(( _new_heading_lines_ + _new_completion_lines_ ))
+
+    # Everything fits.
+    if (( _total_new_lines_ + $compstate[list_lines] <= _ZSH_PULSE_MAX_LINES )); then
+      builtin compadd "$_xopts_[@]" "$_dopt_[@]" "$@"
+      local -i _ret_=$?
+      _zsh_pulse_ta_record_compadd "$_xopts_[@]" "$_dopt_[@]" "$@"
+      return _ret_
+    fi
 
     # Without an array of display strings, create one from the matches.
     if [[ -z $_displ_name_ ]]; then
@@ -443,20 +458,6 @@ if (( has_autocomplete )); then
       _displ_=( "$_matches_[@]" )
       _dopt_=( -d $_displ_name_ )
     fi
-
-    local -i _nmatches_per_line_=$(( 1.0 * $#_matches_ / _new_completion_lines_ ))
-
-    # If a match needs more than one line, make each match fit exactly one.
-    if (( _nmatches_per_line_ < 1 )); then
-      # WORKAROUND: zsh treats a display string exactly $COLUMNS wide as
-      # not fitting on one line.
-      set -A $_displ_name_ ${(@mr:COLUMNS-1:)${(PA)_displ_name_}[@]//$'\n'/\n}
-
-      _dopt_=( -ld $_displ_name_ )
-      (( _nmatches_per_line_ = 1 ))
-    fi
-
-    local -i _new_heading_lines_=$(( _total_new_lines_ - _new_completion_lines_ ))
 
     # Round down before subtracting, or the result is effectively rounded up.
     local -i _nmatches_that_fit_=$((
@@ -691,7 +692,11 @@ if (( has_autocomplete )); then
   _zsh_pulse_typeahead_ensure_dir() {
     if [[ -z $_ZSH_PULSE_TA_DIR || ! -d $_ZSH_PULSE_TA_DIR ]]; then
       _ZSH_PULSE_TA_DIR="${TMPDIR:-/tmp}/zsh-pulse-ta-$$"
-      command mkdir -m 0700 -p -- "$_ZSH_PULSE_TA_DIR" 2>/dev/null || return 1
+      if (( _ZSH_PULSE_TA_HAS_ZF )); then
+        zf_mkdir -m 0700 -p -- "$_ZSH_PULSE_TA_DIR" 2>/dev/null || return 1
+      else
+        command mkdir -m 0700 -p -- "$_ZSH_PULSE_TA_DIR" 2>/dev/null || return 1
+      fi
       _ZSH_PULSE_TA_REQ_FILE="$_ZSH_PULSE_TA_DIR/req"
       _ZSH_PULSE_TA_REPLY_FILE="$_ZSH_PULSE_TA_DIR/reply"
     fi
@@ -851,10 +856,18 @@ if (( has_autocomplete )); then
 
       stty -echo -opost 2>/dev/null
       if (( _zpl_aborted )); then
-        command rm -f -- "$reply_tmp" 2>/dev/null
+        if (( _ZSH_PULSE_TA_HAS_ZF )); then
+          zf_rm -f -- "$reply_tmp" 2>/dev/null
+        else
+          command rm -f -- "$reply_tmp" 2>/dev/null
+        fi
         print -r -- $'\n'"__ZPTA__:ABORT:${w_gen}"
       else
-        command mv -f -- "$reply_tmp" "$reply_file" 2>/dev/null
+        if (( _ZSH_PULSE_TA_HAS_ZF )); then
+          zf_mv -f -- "$reply_tmp" "$reply_file" 2>/dev/null
+        else
+          command mv -f -- "$reply_tmp" "$reply_file" 2>/dev/null
+        fi
         print -r -- $'\n'"__ZPTA__:OK:${w_gen}:${_ZSH_PULSE_TA_W_PARTIAL}:${_ZSH_PULSE_TA_W_NMATCHES}"
       fi
 
@@ -1015,6 +1028,53 @@ if (( has_autocomplete )); then
   }
   zle -C zsh-pulse-typeahead-apply list-choices _zsh_pulse_typeahead_apply_widget
 
+  typeset -g _ZSH_PULSE_TA_CACHE_CTX=""
+  typeset -g _ZSH_PULSE_TA_CACHE_QUERY=""
+  typeset -gi _ZSH_PULSE_TA_CACHE_WIDX=0
+
+  _zsh_pulse_typeahead_cache_ctx() {
+    local buf=$1
+    if [[ $buf != *' '* ]]; then
+      _ZSH_PULSE_TA_CACHE_CTX=""
+      _ZSH_PULSE_TA_CACHE_WIDX=0
+      _ZSH_PULSE_TA_CACHE_QUERY=$buf
+    else
+      local head="${buf% *} "
+      local -a _ws=( ${(z)head} )
+      _ZSH_PULSE_TA_CACHE_CTX=$head
+      _ZSH_PULSE_TA_CACHE_WIDX=${#_ws}
+      if [[ $buf == *' ' ]]; then
+        _ZSH_PULSE_TA_CACHE_QUERY=""
+      else
+        _ZSH_PULSE_TA_CACHE_QUERY=${buf##* }
+      fi
+    fi
+  }
+
+  _zsh_pulse_typeahead_narrow_widget() {
+    emulate -L zsh
+    setopt extendedglob noglob
+    _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
+    (( ${#_zsh_pulse_matches[@]} > 0 )) || return 2
+    compstate[insert]=''
+    compstate[old_list]=''
+    compstate[pattern_insert]=''
+    compstate[list]='list force packed'
+    compstate[list_max]=0
+    builtin compadd -U -Q -d _zsh_pulse_descriptions -a _zsh_pulse_matches
+    compstate[insert]=''
+    _lastcomp[insert]=''
+    compstate[pattern_insert]=''
+    _lastcomp[pattern_insert]=''
+    compstate[list_max]=0
+    MENUSCROLL=0
+    if (( compstate[nmatches] > 0 && compstate[list_lines] > 0 )); then
+      _ZSH_PULSE_TYPEAHEAD_VISIBLE=1
+    fi
+    return 2
+  }
+  zle -C zsh-pulse-typeahead-narrow list-choices _zsh_pulse_typeahead_narrow_widget
+
   _zsh_pulse_typeahead_on_ready() {
     local fd=$1 err=$2
     if [[ -n $err ]]; then
@@ -1084,6 +1144,12 @@ if (( has_autocomplete )); then
         fi
 
         _ZSH_PULSE_TA_APPLY_PARTIAL=${r_partial:-0}
+        # Populate Rust candidate cache from this worker reply for instant
+        # sub-10us narrowing on subsequent characters in the same word.
+        if (( $+builtins[zsh-pulse-complete] )) && [[ -r $_ZSH_PULSE_TA_REPLY_FILE ]]; then
+          _zsh_pulse_typeahead_cache_ctx "$_ZSH_PULSE_TA_REQ_BUFFER"
+          zsh-pulse-complete --cache-store="$_ZSH_PULSE_TA_REPLY_FILE" 2>/dev/null || true
+        fi
         local -a _saved_rh=( "${region_highlight[@]}" )
         _ZSH_PULSE_IN_TYPEAHEAD=1
         zle zsh-pulse-typeahead-apply 2>/dev/null
@@ -1131,6 +1197,24 @@ if (( has_autocomplete )); then
     _ZSH_PULSE_TA_REQ_BUFFER="$BUFFER"
     _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
 
+    # Instant Rust cache narrowing (< 10 us): when typing further within the
+    # same word context, fuzzy-filter the cached batch immediately with zero
+    # debounce wait and zero zpty round-trip.
+    if (( $+builtins[zsh-pulse-complete] )); then
+      _zsh_pulse_typeahead_cache_ctx "$BUFFER"
+      if [[ -n $_ZSH_PULSE_TA_CACHE_QUERY ]]; then
+        local -i _ta_max=${ZSH_PULSE_TYPEAHEAD_LINES:-16}
+        if zsh-pulse-complete --cache-narrow --max=$_ta_max 2>/dev/null; then
+          local -a _saved_rh=( "${region_highlight[@]}" )
+          _ZSH_PULSE_IN_TYPEAHEAD=1
+          zle zsh-pulse-typeahead-narrow 2>/dev/null
+          _ZSH_PULSE_IN_TYPEAHEAD=0
+          region_highlight=( "${_saved_rh[@]}" )
+          return 0
+        fi
+      fi
+    fi
+
     # If a previous completion is actively running (not just debouncing),
     # interrupt it after writing the new req_file so the worker immediately
     # picks up the latest generation without waiting for slow completers.
@@ -1158,7 +1242,11 @@ if (( has_autocomplete )); then
     printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' \
       "$_ZSH_PULSE_TA_GEN" "$PWD" "${LINES:-24}" "${BUFFERLINES:-1}" \
       "${COLUMNS:-80}" "${CURSOR:-0}" "$BUFFER" > "$req_tmp" 2>/dev/null || return 0
-    command mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+    if (( _ZSH_PULSE_TA_HAS_ZF )); then
+      zf_mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+    else
+      command mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+    fi
 
     if (( _zpl_was_running && _ZSH_PULSE_TA_PID > 0 )); then
       kill -INT -- -$_ZSH_PULSE_TA_PID 2>/dev/null || true
@@ -1341,10 +1429,10 @@ if (( has_autosuggest )); then
   zle -N forward-char _zsh_pulse_forward_char_or_accept
   zle -N end-of-line _zsh_pulse_forward_char_or_accept
 
-  # Forward-word / Alt-Right / Alt-F: accepts the next single word of ghost text (Fish feature).
+  # Forward-word / Alt-Right / Alt-F: accepts the next word/path/flag segment of ghost text (Fish parity).
   _zsh_pulse_forward_word_or_accept() {
     if [[ -n $POSTDISPLAY && $CURSOR -ge $#BUFFER ]]; then
-      if [[ $POSTDISPLAY =~ '^([[:space:]]*[^[:space:]]+[[:space:]]*)' ]]; then
+      if [[ $POSTDISPLAY =~ '^([[:space:]]*[^[:space:]/=-]+[[:space:]/=-]*|[[:space:]/=-]+)' ]]; then
         local word="$MATCH"
         BUFFER="$BUFFER$word"
         CURSOR=$#BUFFER
@@ -1536,8 +1624,29 @@ unfunction _zsh_pulse_bind_all 2>/dev/null
 # -----------------------------------------------------------------------------
 
 if (( has_autocomplete )); then
+  _zsh_pulse_chpwd_clear_cache() {
+    if (( $+builtins[zsh-pulse-complete] )); then
+      zsh-pulse-complete --cache-clear 2>/dev/null || true
+      zsh-pulse-complete --set-cwd 2>/dev/null || true
+    fi
+  }
+  _zsh_pulse_preexec_capture() {
+    typeset -g _ZSH_PULSE_LAST_CMD="$1"
+  }
+  _zsh_pulse_precmd_record() {
+    local -i _rc=$?
+    if [[ -n ${_ZSH_PULSE_LAST_CMD-} ]] && (( $+builtins[zsh-pulse-complete] )); then
+      zsh-pulse-complete --record-history=$_rc 2>/dev/null || true
+      _ZSH_PULSE_LAST_CMD=""
+    fi
+  }
   autoload -Uz chpwd_recent_dirs cdr add-zsh-hook 2>/dev/null
   if (( $+functions[chpwd_recent_dirs] )); then
     add-zsh-hook chpwd chpwd_recent_dirs
+  fi
+  if (( $+functions[add-zsh-hook] )); then
+    add-zsh-hook chpwd _zsh_pulse_chpwd_clear_cache
+    add-zsh-hook preexec _zsh_pulse_preexec_capture
+    add-zsh-hook precmd _zsh_pulse_precmd_record
   fi
 fi

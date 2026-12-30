@@ -404,22 +404,18 @@ zsh-pulse-highlight-known() {
 # shell and the lexer cannot end with the wrong word coloured red. A command
 # word the shell was not asked about is left alone entirely.
 typeset -g _ZSH_PULSE_IN_TYPEAHEAD=0
+typeset -gi _ZSH_PULSE_HAS_NATIVE_CMD=0
+typeset -gi _ZSH_PULSE_CMD_IDX_READY=0
+if (( $+builtins[zsh-pulse-highlight] )) && zsh-pulse-highlight --has-native-cmd-lookup 2>/dev/null; then
+  _ZSH_PULSE_HAS_NATIVE_CMD=1
+fi
 
 zsh-pulse-highlight-redraw() {
   # Never run redraw/typeahead hooks inside the forked zpty completion worker.
   (( ${_ZSH_PULSE_TA_IS_WORKER:-0} )) && return 0
 
-  # Self-heal menu active state if complist has exited or aborted
-  if [[ $KEYMAP != menuselect ]]; then
-    if (( ! $+builtins[zsh-pulse-complete] )) || ! zsh-pulse-complete --is-menu-active 2>/dev/null; then
-      _ZSH_PULSE_MENU_ACTIVE=0
-    fi
-  fi
-
-  # When menu selection or completion is active, immediately unset ghost autosuggestions
-  # and skip both typeahead and highlight mutation to prevent screen flicker and cursor desynchronization.
-  if [[ $KEYMAP == menuselect || $_ZSH_PULSE_MENU_ACTIVE == 1 ]] ||
-     { (( $+builtins[zsh-pulse-complete] )) && zsh-pulse-complete --is-menu-active 2>/dev/null; }; then
+  # Fast menu guard: avoid spawning separate builtin calls on the common path.
+  if [[ $KEYMAP == menuselect || $_ZSH_PULSE_MENU_ACTIVE == 1 ]]; then
     unset POSTDISPLAY
     return 0
   fi
@@ -429,21 +425,14 @@ zsh-pulse-highlight-redraw() {
     _zsh_pulse_hist_searching=0
   fi
 
+  local -i _do_hl=0 _do_as=0
+  [[ ${ZSH_PULSE_HIGHLIGHT:-1} != (0|[fF][aA][lL][sS][eE]|[oO][fF][fF]|[nN][oO]) ]] && (( $+builtins[zsh-pulse-highlight] )) && _do_hl=1
+  [[ ${ZSH_PULSE_AUTOSUGGEST:-1} != (0|[fF][aA][lL][sS][eE]|[oO][fF][fF]|[nN][oO]) ]] && (( ! PENDING && ! KEYS_QUEUED_COUNT && ! _zsh_pulse_hist_searching && CURSOR >= $#BUFFER && $#BUFFER > 0 )) && _do_as=1
+
   # Real-time type-ahead completion auto-listing below prompt (like zsh-autocomplete).
-  # MUST NEVER run if:
-  # 1. We are already inside a typeahead widget call (prevent re-entrancy recursion).
-  # 2. We are in menu selection (KEYMAP == menuselect, or localkeymap/menucmp).
-  # 3. A completion/menu/search widget is currently running or was the last widget.
-  # Calling any completion widget while complist.so is in menu-select corrupts Zsh's C heap and causes SIGSEGV.
   if [[ ${ZSH_PULSE_COMPLETION:-1} != (0|[fF][aA][lL][sS][eE]|[oO][fF][fF]|[nN][oO]) ]]; then
     if (( ! PENDING && ! KEYS_QUEUED_COUNT && ${+functions[compdef]} )); then
       if (( _ZSH_PULSE_IN_TYPEAHEAD == 0 )); then
-        # `$WIDGET` is this hook's own name while the hook runs, so it cannot
-        # tell us which widget triggered the redraw: it is always
-        # `zsh-pulse-highlight-redraw` here. Excluding `zsh-pulse-*` on
-        # `$WIDGET` therefore excluded the hook itself and silently disabled
-        # typeahead. `$LASTWIDGET` is the widget that caused the redraw, and
-        # that is the one the guard must look at.
         if [[ ${LASTWIDGET##.} != (menu-select|*menu*|*complete*|zsh-pulse-tab|zsh-pulse-history-search|*select*|*search*) ]]; then
           if [[ -n $BUFFER && "$BUFFER" != "$_ZSH_PULSE_LAST_TYPEAHEAD" ]]; then
             _ZSH_PULSE_LAST_TYPEAHEAD="$BUFFER"
@@ -466,32 +455,62 @@ zsh-pulse-highlight-redraw() {
     fi
   fi
 
-  # Native Rust syntax highlighting (sub-microsecond)
-  # ALWAYS executed after typeahead so region_highlight is published freshly for ZLE redraw.
-  if [[ ${ZSH_PULSE_HIGHLIGHT:-1} != (0|[fF][aA][lL][sS][eE]|[oO][fF][fF]|[nN][oO]) ]] && (( $+builtins[zsh-pulse-highlight] )); then
-    local -a args
-    zsh-pulse-highlight-command
-    args=( --region-highlight "${ZSH_PULSE_COMMAND_ARGS[@]}" )
-    # The arguments are quoted: a command word may hold a character that is
-    # a glob pattern — `*`, `?`, `[` — and with `GLOB_SUBST` set in the
-    # user's configuration an unquoted expansion would be matched against
-    # the filesystem, and a word with no match would abort the call.
-    zsh-pulse-highlight "${args[@]}"
-  fi
+  # Fused native Rust syntax highlighting + menu check + autosuggestion:
+  # 1 builtin call per redraw instead of 3, and zero Zsh word-splitting once
+  # the background PATH executable index is ready.
+  if (( _do_hl )); then
+    local -i _rc=0
+    if (( _ZSH_PULSE_HAS_NATIVE_CMD && ! _ZSH_PULSE_CMD_IDX_READY )); then
+      zsh-pulse-highlight --is-cmd-index-ready 2>/dev/null && _ZSH_PULSE_CMD_IDX_READY=1
+    fi
+    if (( _ZSH_PULSE_HAS_NATIVE_CMD && _ZSH_PULSE_CMD_IDX_READY )); then
+      if (( _do_as )); then
+        zsh-pulse-highlight --region-highlight --native-cmd --skip-if-menu-active --autosuggest
+      else
+        zsh-pulse-highlight --region-highlight --native-cmd --skip-if-menu-active
+      fi
+      _rc=$?
+    else
+      local -a args
+      zsh-pulse-highlight-command
+      if (( _do_as )); then
+        args=( --region-highlight --skip-if-menu-active --autosuggest "${ZSH_PULSE_COMMAND_ARGS[@]}" )
+      else
+        args=( --region-highlight --skip-if-menu-active "${ZSH_PULSE_COMMAND_ARGS[@]}" )
+      fi
+      zsh-pulse-highlight "${args[@]}"
+      _rc=$?
+    fi
 
-  # Real-time ghost autosuggestion from zsh-pulse (sub-10us latency)
-  if [[ ${ZSH_PULSE_AUTOSUGGEST:-1} != (0|[fF][aA][lL][sS][eE]|[oO][fF][fF]|[nN][oO]) ]]; then
-    if (( ! PENDING && ! KEYS_QUEUED_COUNT && ! _zsh_pulse_hist_searching )); then
-      if [[ $CURSOR -ge $#BUFFER && -n $BUFFER ]] && (( $+builtins[zsh-pulse-complete] )); then
-        zsh-pulse-complete --autosuggest 2>/dev/null
-        if [[ -n $_zsh_pulse_autosuggestion ]]; then
-          POSTDISPLAY="$_zsh_pulse_autosuggestion"
-        else
-          unset POSTDISPLAY
-        fi
+    if (( _rc == 2 )); then
+      unset POSTDISPLAY
+      return 0
+    fi
+    _ZSH_PULSE_MENU_ACTIVE=0
+
+    if (( _do_as )); then
+      if [[ -n $_zsh_pulse_autosuggestion ]]; then
+        POSTDISPLAY="$_zsh_pulse_autosuggestion"
       else
         unset POSTDISPLAY
       fi
+    else
+      unset POSTDISPLAY
+    fi
+    return 0
+  fi
+
+  # Highlighting disabled: fall back to standalone menu check + autosuggest.
+  if (( $+builtins[zsh-pulse-complete] )) && zsh-pulse-complete --is-menu-active 2>/dev/null; then
+    unset POSTDISPLAY
+    return 0
+  fi
+  _ZSH_PULSE_MENU_ACTIVE=0
+
+  if (( _do_as )) && (( $+builtins[zsh-pulse-complete] )); then
+    zsh-pulse-complete --autosuggest 2>/dev/null
+    if [[ -n $_zsh_pulse_autosuggestion ]]; then
+      POSTDISPLAY="$_zsh_pulse_autosuggestion"
     else
       unset POSTDISPLAY
     fi
@@ -529,7 +548,11 @@ zsh-pulse-highlight-line-init() {
   _zsh_pulse_hist_orig_buffer=""
   _zsh_pulse_hist_orig_no=0
   _zsh_pulse_hist_cursor=0
-  zsh-pulse-highlight --reset
+  (( $+builtins[zsh-pulse-highlight] )) && zsh-pulse-highlight --reset
+  # Refresh history index once per new prompt, never on keystrokes.
+  if (( $+builtins[zsh-pulse-complete] )) && [[ ${ZSH_PULSE_HISTORY:-1} != (0|[fF][aA][lL][sS][eE]|[oO][fF][fF]|[nN][oO]) ]]; then
+    zsh-pulse-complete --refresh-history 2>/dev/null
+  fi
 }
 
 # Install the hooks.

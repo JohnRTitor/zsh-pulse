@@ -105,11 +105,20 @@ pub enum WorkerError {
     SpawnFailed(std::io::Error),
 }
 
+/// A background fire-and-forget closure run on the worker thread.
+/// Must never touch Zsh state or call into Zsh C APIs.
+pub type BgTask = Box<dyn FnOnce() + Send + 'static>;
+
+enum WorkerMsg {
+    Job(Job),
+    Bg(BgTask),
+}
+
 /// A handle to the worker thread.
 #[derive(Debug)]
 pub struct Worker {
     /// `None` after [`Worker::stop`]; dropping the sender ends the thread.
-    tx: Mutex<Option<Sender<Job>>>,
+    tx: Mutex<Option<Sender<WorkerMsg>>>,
     /// `Receiver` is `Send` but not `Sync`, so it needs a mutex for the
     /// handle itself to be shareable across threads.
     rx: Mutex<Receiver<Reply>>,
@@ -130,7 +139,7 @@ impl Worker {
     /// [`WorkerError::SpawnFailed`] if the OS refuses the thread. Deliberately
     /// not a panic: a shell must not die because a thread could not start.
     pub fn spawn() -> Result<Self, WorkerError> {
-        let (tx, rx) = channel::<Job>();
+        let (tx, rx) = channel::<WorkerMsg>();
         let (out_tx, out_rx) = channel::<Reply>();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
@@ -143,16 +152,23 @@ impl Worker {
             // should not hand out a default multi-megabyte stack.
             .stack_size(256 * 1024)
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let checksum = checksum(&job.payload);
-                    if out_tx
-                        .send(Reply {
-                            revision: job.revision,
-                            checksum,
-                        })
-                        .is_err()
-                    {
-                        break;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WorkerMsg::Job(job) => {
+                            let checksum = checksum(&job.payload);
+                            if out_tx
+                                .send(Reply {
+                                    revision: job.revision,
+                                    checksum,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        WorkerMsg::Bg(task) => {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                        }
                     }
                     if flag.load(Ordering::Relaxed) {
                         break;
@@ -221,6 +237,16 @@ impl Worker {
         self.stop.load(Ordering::Relaxed)
     }
 
+    /// Enqueue a non-blocking background task on the worker thread.
+    /// Returns `false` if the worker is stopped/unavailable.
+    pub fn submit_bg(&self, task: BgTask) -> bool {
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        tx.send(WorkerMsg::Bg(task)).is_ok()
+    }
+
     /// Submit work and wait up to `timeout` for the reply.
     ///
     /// # Errors
@@ -238,7 +264,7 @@ impl Worker {
             let Some(tx) = guard.as_ref() else {
                 return Err(WorkerError::Disconnected);
             };
-            tx.send(Job { revision, payload })
+            tx.send(WorkerMsg::Job(Job { revision, payload }))
                 .map_err(|_| WorkerError::Disconnected)?;
         }
         let rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
@@ -623,7 +649,8 @@ mod tests {
     fn submit_without_waiting(w: &Worker, revision: u64, payload: Vec<u8>) {
         let guard = w.tx.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.as_ref().expect("the worker has a sender");
-        tx.send(Job { revision, payload }).expect("send");
+        tx.send(WorkerMsg::Job(Job { revision, payload }))
+            .expect("send");
     }
 
     /// Wait for the number of worker threads to reach `want`.

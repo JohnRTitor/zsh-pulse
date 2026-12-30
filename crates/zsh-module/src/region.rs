@@ -81,50 +81,199 @@ pub fn merge_entries(existing: &[String], ours: &[std::ffi::CString]) -> Vec<std
 /// TODO: will do finer-grained token kinds.
 pub fn attribute(style: StyleId) -> Option<&'static str> {
     match style {
-        // callable-known (patina `dynamic.callable`): cyan.
         StyleId::Command => Some("fg=cyan"),
-        // callable-missing (patina `dynamic.callable.missing`): red.
-        // Bold is kept for visibility; patina specifies colour, not weight.
         StyleId::UnknownCommand => Some("fg=red,bold"),
-        // keyword (patina `keyword`): blue.
         StyleId::ReservedWord => Some("fg=blue"),
-        // global alias: no dedicated patina key; keep a distinct highlight.
         StyleId::GlobalAlias => Some("bg=blue"),
-        // options/flags: no dedicated patina key; keep cyan.
         StyleId::Option => Some("fg=cyan"),
-        // dynamic.path (patina): underline. Directory keeps the underline;
-        // without a distinct "path type" style it cannot be told apart yet.
         StyleId::Path => Some("underline"),
         StyleId::PathToDir => Some("underline"),
-        // storage / variable assignment (patina `storage`): blue.
         StyleId::Assignment => Some("fg=blue"),
-        // string (patina `string`): green.
         StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=green"),
-        // constant.character.escape (patina): yellow.
         StyleId::Escape => Some("fg=yellow"),
-        // comment (patina): #a0a0a0. zsh attributes only support the 8
-        // named colours, so this is the closest available mapping.
         StyleId::Comment => Some("fg=white"),
-        // operators/punctuation: no exact patina key in this set; keep red.
         StyleId::Operator | StyleId::Redirect => Some("fg=red"),
-        // command substitution / grouping punctuation: patina resets command
-        // substitution parens to terminal defaults; with a single style we
-        // leave the construct uncoloured rather than miscolour it.
         StyleId::Substitution => None,
-        // variable/parameter expansion (patina `variable.other` /
-        // `punctuation.definition.variable`): yellow.
         StyleId::ParamExpansion => Some("fg=yellow"),
-        // globs: no dedicated patina key; keep a visible style.
         StyleId::Glob => Some("fg=blue,bold"),
-        // bracket pair highlight at cursor: patina `punctuation.section` is
-        // yellow; standout keeps it readable against the cursor context.
         StyleId::PairedBracket => Some("fg=yellow,bold"),
-        // unmatched bracket: patina marks errors red.
         StyleId::BracketError => Some("fg=red,bold"),
-        // A recognized subcommand (adapter-provided): mark as callable/prominent.
         StyleId::Subcommand => Some("fg=cyan"),
         StyleId::Argument => None,
     }
+}
+
+/// Active theme attribute resolver (configured once via `ZSH_PULSE_THEME`).
+/// Supports: `patina` (default), `fish`, `ansi8`, `catppuccin-mocha`,
+/// `tokyonight`, `dracula`, `gruvbox`, `nord`.
+pub fn active_attribute(style: StyleId) -> Option<&'static str> {
+    static THEME: std::sync::OnceLock<ThemeKind> = std::sync::OnceLock::new();
+    let theme = *THEME.get_or_init(|| {
+        let name = std::env::var("ZSH_PULSE_THEME")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let has_truecolor = std::env::var("COLORTERM")
+            .map(|v| {
+                let l = v.to_ascii_lowercase();
+                l.contains("truecolor") || l.contains("24bit")
+            })
+            .unwrap_or(false);
+        match name.as_str() {
+            "fish" => ThemeKind::Fish,
+            "ansi8" => ThemeKind::Ansi8,
+            "catppuccin-mocha" | "catppuccin" if has_truecolor => ThemeKind::CatppuccinMocha,
+            "tokyonight" | "tokyo-night" if has_truecolor => ThemeKind::TokyoNight,
+            "dracula" if has_truecolor => ThemeKind::Dracula,
+            "gruvbox" if has_truecolor => ThemeKind::Gruvbox,
+            "nord" if has_truecolor => ThemeKind::Nord,
+            _ => ThemeKind::Patina,
+        }
+    });
+    match theme {
+        ThemeKind::Patina | ThemeKind::Ansi8 => attribute(style),
+        ThemeKind::Fish => match style {
+            StyleId::Command | StyleId::Subcommand => Some("fg=blue,bold"),
+            StyleId::UnknownCommand => Some("fg=red,bold"),
+            StyleId::ReservedWord => Some("fg=blue"),
+            StyleId::GlobalAlias => Some("bg=blue"),
+            StyleId::Option => Some("fg=cyan"),
+            StyleId::Path | StyleId::PathToDir => Some("underline"),
+            StyleId::Assignment => Some("fg=cyan"),
+            StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=yellow"),
+            StyleId::Escape => Some("fg=cyan"),
+            StyleId::Comment => Some("fg=red"),
+            StyleId::Operator | StyleId::Redirect => Some("fg=cyan"),
+            StyleId::ParamExpansion => Some("fg=cyan"),
+            StyleId::Glob => Some("fg=cyan,bold"),
+            StyleId::PairedBracket => Some("fg=green,bold"),
+            StyleId::BracketError => Some("fg=red,bold"),
+            StyleId::Substitution | StyleId::Argument => None,
+        },
+        ThemeKind::CatppuccinMocha => match style {
+            StyleId::Command => Some("fg=#89b4fa"),
+            StyleId::Subcommand => Some("fg=#94e2d5"),
+            StyleId::UnknownCommand => Some("fg=#f38ba8,bold"),
+            StyleId::ReservedWord => Some("fg=#cba6f7"),
+            StyleId::GlobalAlias => Some("bg=#313244,fg=#89dceb"),
+            StyleId::Option => Some("fg=#74c7ec"),
+            StyleId::Path => Some("fg=#f5e0dc,underline"),
+            StyleId::PathToDir => Some("fg=#89b4fa,underline"),
+            StyleId::Assignment => Some("fg=#f9e2af"),
+            StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=#a6e3a1"),
+            StyleId::Escape => Some("fg=#f5c2e7"),
+            StyleId::Comment => Some("fg=#6c7086,italic"),
+            StyleId::Operator | StyleId::Redirect => Some("fg=#fab387"),
+            StyleId::ParamExpansion => Some("fg=#f2cdcd"),
+            StyleId::Glob => Some("fg=#f9e2af,bold"),
+            StyleId::PairedBracket => Some("fg=#f9e2af,bold"),
+            StyleId::BracketError => Some("fg=#f38ba8,bold"),
+            StyleId::Substitution | StyleId::Argument => None,
+        },
+        ThemeKind::TokyoNight => match style {
+            StyleId::Command => Some("fg=#7aa2f7"),
+            StyleId::Subcommand => Some("fg=#7dcfff"),
+            StyleId::UnknownCommand => Some("fg=#f7768e,bold"),
+            StyleId::ReservedWord => Some("fg=#bb9af7"),
+            StyleId::GlobalAlias => Some("bg=#292e42,fg=#7dcfff"),
+            StyleId::Option => Some("fg=#2ac3de"),
+            StyleId::Path => Some("fg=#c0caf5,underline"),
+            StyleId::PathToDir => Some("fg=#7aa2f7,underline"),
+            StyleId::Assignment => Some("fg=#e0af68"),
+            StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=#9ece6a"),
+            StyleId::Escape => Some("fg=#ff9e64"),
+            StyleId::Comment => Some("fg=#565f89,italic"),
+            StyleId::Operator | StyleId::Redirect => Some("fg=#89ddff"),
+            StyleId::ParamExpansion => Some("fg=#e0af68"),
+            StyleId::Glob => Some("fg=#ff9e64,bold"),
+            StyleId::PairedBracket => Some("fg=#ff9e64,bold"),
+            StyleId::BracketError => Some("fg=#f7768e,bold"),
+            StyleId::Substitution | StyleId::Argument => None,
+        },
+        ThemeKind::Dracula => match style {
+            StyleId::Command => Some("fg=#50fa7b"),
+            StyleId::Subcommand => Some("fg=#8be9fd"),
+            StyleId::UnknownCommand => Some("fg=#ff5555,bold"),
+            StyleId::ReservedWord => Some("fg=#ff79c6"),
+            StyleId::GlobalAlias => Some("bg=#44475a,fg=#8be9fd"),
+            StyleId::Option => Some("fg=#8be9fd"),
+            StyleId::Path => Some("fg=#f8f8f2,underline"),
+            StyleId::PathToDir => Some("fg=#bd93f9,underline"),
+            StyleId::Assignment => Some("fg=#ffb86c"),
+            StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=#f1fa8c"),
+            StyleId::Escape => Some("fg=#ff79c6"),
+            StyleId::Comment => Some("fg=#6272a4,italic"),
+            StyleId::Operator | StyleId::Redirect => Some("fg=#ff79c6"),
+            StyleId::ParamExpansion => Some("fg=#ffb86c"),
+            StyleId::Glob => Some("fg=#bd93f9,bold"),
+            StyleId::PairedBracket => Some("fg=#f1fa8c,bold"),
+            StyleId::BracketError => Some("fg=#ff5555,bold"),
+            StyleId::Substitution | StyleId::Argument => None,
+        },
+        ThemeKind::Gruvbox => match style {
+            StyleId::Command => Some("fg=#b8bb26"),
+            StyleId::Subcommand => Some("fg=#8ec07c"),
+            StyleId::UnknownCommand => Some("fg=#fb4934,bold"),
+            StyleId::ReservedWord => Some("fg=#fe8019"),
+            StyleId::GlobalAlias => Some("bg=#3c3836,fg=#83a598"),
+            StyleId::Option => Some("fg=#83a598"),
+            StyleId::Path => Some("fg=#ebdbb2,underline"),
+            StyleId::PathToDir => Some("fg=#83a598,underline"),
+            StyleId::Assignment => Some("fg=#fabd2f"),
+            StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=#b8bb26"),
+            StyleId::Escape => Some("fg=#d3869b"),
+            StyleId::Comment => Some("fg=#928374,italic"),
+            StyleId::Operator | StyleId::Redirect => Some("fg=#fe8019"),
+            StyleId::ParamExpansion => Some("fg=#fabd2f"),
+            StyleId::Glob => Some("fg=#d3869b,bold"),
+            StyleId::PairedBracket => Some("fg=#fabd2f,bold"),
+            StyleId::BracketError => Some("fg=#fb4934,bold"),
+            StyleId::Substitution | StyleId::Argument => None,
+        },
+        ThemeKind::Nord => match style {
+            StyleId::Command => Some("fg=#88c0d0"),
+            StyleId::Subcommand => Some("fg=#8fbcbb"),
+            StyleId::UnknownCommand => Some("fg=#bf616a,bold"),
+            StyleId::ReservedWord => Some("fg=#81a1c1"),
+            StyleId::GlobalAlias => Some("bg=#3b4252,fg=#88c0d0"),
+            StyleId::Option => Some("fg=#81a1c1"),
+            StyleId::Path => Some("fg=#d8dee9,underline"),
+            StyleId::PathToDir => Some("fg=#81a1c1,underline"),
+            StyleId::Assignment => Some("fg=#ebcb8b"),
+            StyleId::SingleQuoted | StyleId::DoubleQuoted | StyleId::Heredoc => Some("fg=#a3be8c"),
+            StyleId::Escape => Some("fg=#ebcb8b"),
+            StyleId::Comment => Some("fg=#616e88,italic"),
+            StyleId::Operator | StyleId::Redirect => Some("fg=#81a1c1"),
+            StyleId::ParamExpansion => Some("fg=#ebcb8b"),
+            StyleId::Glob => Some("fg=#b48ead,bold"),
+            StyleId::PairedBracket => Some("fg=#ebcb8b,bold"),
+            StyleId::BracketError => Some("fg=#bf616a,bold"),
+            StyleId::Substitution | StyleId::Argument => None,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeKind {
+    Patina,
+    Ansi8,
+    Fish,
+    CatppuccinMocha,
+    TokyoNight,
+    Dracula,
+    Gruvbox,
+    Nord,
+}
+
+/// Configured maximum number of published `region_highlight` entries.
+pub fn max_entries() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("ZSH_PULSE_MAX_REGIONS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.clamp(32, 512))
+            .unwrap_or(128)
+    })
 }
 
 /// The reusable buffer the `region_highlight` entries are built in.
@@ -162,11 +311,12 @@ impl Entries {
     /// Write our own entries into the buffer, which must already be empty.
     fn build_into(&mut self, spans: &[HighlightSpan], offsets: Option<&[u32]>) -> bool {
         let mut truncated = false;
+        let limit = max_entries();
         for span in spans {
-            let Some(attr) = attribute(span.style) else {
+            let Some(attr) = active_attribute(span.style) else {
                 continue;
             };
-            if self.count >= MAX_ENTRIES {
+            if self.count >= limit {
                 truncated = true;
                 break;
             }
@@ -455,13 +605,14 @@ mod tests {
     #[test]
     fn the_number_of_entries_is_capped_and_the_truncation_is_reported() {
         let offsets = highlight::char_offsets(b"echo");
-        let spans: Vec<HighlightSpan> = (0..MAX_ENTRIES + 10)
+        let limit = max_entries();
+        let spans: Vec<HighlightSpan> = (0..limit + 10)
             .map(|_| HighlightSpan::new(0, 4, StyleId::Command))
             .collect();
         let mut entries = Entries::new();
         let truncated = entries.build(&spans, Some(&offsets));
         assert!(truncated, "the truncation must be reported");
-        assert_eq!(entries.len(), MAX_ENTRIES);
+        assert_eq!(entries.len(), limit);
     }
 
     #[test]

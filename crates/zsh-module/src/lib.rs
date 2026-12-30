@@ -91,6 +91,26 @@ pub(crate) fn debug_enabled() -> &'static bool {
     DEBUG.get_or_init(|| std::env::var_os("ZSH_PULSE_DEBUG").is_some())
 }
 
+/// Optional user-configured precommand wrappers from `ZSH_PULSE_WRAPPERS`
+/// (space-, colon-, or comma-separated). Resolved once; zero allocations per redraw.
+pub(crate) fn extra_wrappers() -> &'static [&'static [u8]] {
+    static WRAPPERS: OnceLock<&'static [&'static [u8]]> = OnceLock::new();
+    WRAPPERS.get_or_init(|| {
+        let Ok(raw) = std::env::var("ZSH_PULSE_WRAPPERS") else {
+            return &[];
+        };
+        let leaked: Vec<&'static [u8]> = raw
+            .split(|c: char| c.is_ascii_whitespace() || c == ':' || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let b: &'static [u8] = Box::leak(s.as_bytes().to_vec().into_boxed_slice());
+                b
+            })
+            .collect();
+        Box::leak(leaked.into_boxed_slice())
+    })
+}
+
 /// The most arguments any builtin will look at.
 #[allow(dead_code)]
 pub(crate) const MAX_ARGUMENTS: usize = 64;
@@ -436,18 +456,39 @@ pub unsafe extern "C" fn setup_(_m: Module) -> std::ffi::c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn boot_(_m: Module) -> std::ffi::c_int {
     guard(0, || {
-        if let Some(w) = engine::worker::shared() {
-            if let Ok(reply) = w.submit(
-                0,
-                b"zsh-pulse-probe".to_vec(),
-                std::time::Duration::from_millis(200),
-            ) {
-                debug(&format!(
-                    "worker ready: rev={} checksum={}",
-                    reply.revision, reply.checksum
-                ));
+        #[cfg(any(
+            feature = "autocomplete",
+            feature = "history",
+            feature = "history-navigation"
+        ))]
+        #[cfg(any(
+            feature = "autocomplete",
+            feature = "history",
+            feature = "history-navigation"
+        ))]
+        {
+            let _ = engine().load_subcommands_async();
+        }
+        if let Some(path_os) = std::env::var_os("PATH") {
+            use std::os::unix::ffi::OsStrExt as _;
+            let queued = engine().warm_command_index_async(path_os.as_bytes().to_vec());
+            if queued {
+                debug("worker ready: background PATH index queued");
+            } else {
+                debug("worker unavailable; continuing single-threaded");
             }
+        } else if let Some(w) = engine::worker::shared() {
+            let _ = w;
+            debug("worker ready");
         } else {
+            debug("worker unavailable; continuing single-threaded");
+        }
+        #[cfg(not(any(
+            feature = "autocomplete",
+            feature = "history",
+            feature = "history-navigation"
+        )))]
+        if engine::worker::shared().is_none() {
             debug("worker unavailable; continuing single-threaded");
         }
         0
@@ -459,6 +500,12 @@ pub unsafe extern "C" fn cleanup_(_m: Module) -> std::ffi::c_int {
     guard(0, || {
         debug("cleanup_: stopping the worker");
         engine::worker::shutdown_shared();
+        #[cfg(any(
+            feature = "autocomplete",
+            feature = "history",
+            feature = "history-navigation"
+        ))]
+        engine().flush_subcommands();
         0
     })
 }
@@ -468,6 +515,12 @@ pub unsafe extern "C" fn finish_(_m: Module) -> std::ffi::c_int {
     guard(0, || {
         debug("finish_: stopping the worker");
         engine::worker::shutdown_shared();
+        #[cfg(any(
+            feature = "autocomplete",
+            feature = "history",
+            feature = "history-navigation"
+        ))]
+        engine().flush_subcommands();
         0
     })
 }

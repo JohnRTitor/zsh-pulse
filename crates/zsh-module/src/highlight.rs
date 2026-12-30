@@ -105,6 +105,10 @@ struct Highlighter {
     /// Used to take a cheaper clear path on bailout when no foreign regions
     /// need to be preserved.
     has_foreign_regions: bool,
+    /// Scratch buffer for native in-process command hash-table lookups.
+    cmd_scratch: Vec<u8>,
+    /// Reused command answers populated by native hash-table lookup.
+    native_answers: CommandAnswers,
 }
 
 impl Highlighter {
@@ -137,6 +141,7 @@ impl Highlighter {
         too_long: bool,
         publish: bool,
         answers: &CommandAnswers,
+        native_cmd: bool,
     ) {
         if too_long {
             // Too long to be worth highlighting. The highlights that are on
@@ -176,13 +181,60 @@ impl Highlighter {
             spans,
             paths,
             scratch,
+            cmd_scratch,
+            native_answers,
             ..
         } = self;
         let tokens = cache.tokens();
         // The path lookups are timed from the start of the keystroke, so
         // that every path of this keystroke is judged by the same clock.
         scratch.now = started;
-        build_spans(spans, paths, scratch, api, buffer, tokens, answers);
+        if native_cmd && api.has_native_cmd_lookup() {
+            collect_native_command_answers(
+                api,
+                buffer,
+                tokens,
+                cmd_scratch,
+                native_answers,
+            );
+            build_spans(spans, paths, scratch, api, buffer, tokens, native_answers);
+        } else {
+            build_spans(spans, paths, scratch, api, buffer, tokens, answers);
+        }
+
+        // Apply shell grammar invariants and dynamically learned subcommands (zero hardcoded CLI lists).
+        {
+            struct EngineSubcmdLookup;
+            impl highlight::SubcommandLookup for EngineSubcmdLookup {
+                #[inline]
+                fn is_subcommand(&self, cmd: &[u8], parents: &[&[u8]], candidate: &[u8]) -> bool {
+                    #[cfg(any(
+                        feature = "autocomplete",
+                        feature = "history",
+                        feature = "history-navigation"
+                    ))]
+                    {
+                        engine().is_subcommand(cmd, parents, candidate)
+                    }
+                    #[cfg(not(any(
+                        feature = "autocomplete",
+                        feature = "history",
+                        feature = "history-navigation"
+                    )))]
+                    {
+                        let _ = (cmd, parents, candidate);
+                        false
+                    }
+                }
+            }
+            highlight::apply_chromas(
+                &mut self.spans,
+                buffer,
+                cache.tokens(),
+                crate::extra_wrappers(),
+                &EngineSubcmdLookup,
+            );
+        }
 
         // Overlay bracket and quote spans (paired bracket touches and unclosed errors)
         let cursor_byte = match cursor {
@@ -596,6 +648,84 @@ enum WordStyle {
 // ---------------------------------------------------------------------------
 // Building the spans
 // ---------------------------------------------------------------------------
+
+/// Populate `out` with command classifications queried directly from Zsh's
+/// internal hash tables (`reswdtab`, `aliastab`, `shfunctab`, `builtintab`,
+/// `cmdnamtab`, `sufaliastab`). Zero Zsh word-splitting, zero forks.
+fn collect_native_command_answers(
+    api: &Api,
+    buffer: &[u8],
+    tokens: &[Token],
+    scratch: &mut Vec<u8>,
+    out: &mut CommandAnswers,
+) {
+    out.clear();
+    for token in tokens {
+        if token.kind != TokenKind::Command {
+            continue;
+        }
+        let raw = token_bytes(token, buffer);
+        if raw.is_empty() || out.knowledge_of(raw).is_some() {
+            continue;
+        }
+        // Strip basic single/double quotes and backslashes for lookup (matching `${(Q)word}`
+        // for the common case) while keeping `raw` as the key matched by the highlighter.
+        scratch.clear();
+        let mut i = 0;
+        let mut has_nul = false;
+        while i < raw.len() {
+            let b = raw[i];
+            if b == 0 {
+                has_nul = true;
+                break;
+            }
+            if b == b'\\' && i + 1 < raw.len() {
+                let next = raw[i + 1];
+                if next == 0 {
+                    has_nul = true;
+                    break;
+                }
+                scratch.push(next);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' || b == b'"' {
+                i += 1;
+                continue;
+            }
+            scratch.push(b);
+            i += 1;
+        }
+        if has_nul || scratch.is_empty() {
+            continue;
+        }
+        scratch.push(0);
+        let Ok(cstr) = std::ffi::CStr::from_bytes_with_nul(scratch) else {
+            continue;
+        };
+        if let Some(kind) = api.classify_command(cstr) {
+            let mut knowledge = match kind {
+                zsh_abi::NativeCmdKind::Known => CommandKnowledge::Known,
+                zsh_abi::NativeCmdKind::Unknown => CommandKnowledge::Unknown,
+                zsh_abi::NativeCmdKind::Reserved => CommandKnowledge::Reserved,
+                zsh_abi::NativeCmdKind::GlobalAlias => CommandKnowledge::GlobalAlias,
+            };
+            // Zsh populates `cmdnamtab` lazily; consult our in-memory `$PATH`
+            // executable index before declaring a command unknown.
+            #[cfg(any(
+                feature = "autocomplete",
+                feature = "history",
+                feature = "history-navigation"
+            ))]
+            if knowledge == CommandKnowledge::Unknown {
+                if let Some(true) = engine().is_path_executable(cstr.to_bytes()) {
+                    knowledge = CommandKnowledge::Known;
+                }
+            }
+            out.push(raw, knowledge);
+        }
+    }
+}
 
 /// Build the styled spans of the line.
 ///
@@ -1071,21 +1201,7 @@ enum PathKind {
     Dir,
 }
 
-/// One remembered answer about a path.
-#[derive(Debug)]
-struct PathEntry {
-    /// The resolved path.
-    path: Box<[u8]>,
-    /// What it is, if it exists.
-    kind: Option<PathKind>,
-    /// When the answer was made.
-    ///
-    /// The answer goes stale: a file that is created while the user is
-    /// typing must be picked up, and a file that is deleted must stop
-    /// being highlighted. The entry is therefore only trusted for
-    /// [`PATH_TTL`].
-    looked_up: Instant,
-}
+/// Warm the `$PATH` executable index asynchronously inside `boot_`.
 
 /// The answers to "does this path exist, and what is it?".
 ///
@@ -1103,63 +1219,47 @@ struct PathEntry {
 /// looking the path up again once the answer has grown old.
 #[derive(Debug, Default)]
 struct PathCache {
-    /// The answers, in the order they were found.
-    entries: Vec<PathEntry>,
+    /// O(1) map of resolved path -> (cached kind, lookup timestamp).
+    entries: std::collections::HashMap<Box<[u8]>, (Option<PathKind>, Instant)>,
 }
 
 /// How many paths are remembered.
-///
-/// A session can see a lot of paths, and the cache must not grow without
-/// bound. When it is full it is emptied, which costs one `stat` per path
-/// again and nothing more.
-const MAX_CACHED_PATHS: usize = 64;
+const MAX_CACHED_PATHS: usize = 512;
 
 /// How long an answer about a path is trusted.
-///
-/// Two seconds is short enough that a file the user has just created is
-/// picked up while they are still typing the line that names it, and long
-/// enough that the repeated lookups of a single line — one per keystroke —
-/// are served from the cache.
-///
-/// The lookup itself is a `stat(2)`: it does not fork and it does not
-/// block for long, so looking a path up again is cheap. What the cache
-/// saves is the *number* of them, not their cost.
 const PATH_TTL: Duration = Duration::from_secs(2);
 
 impl PathCache {
-    /// What the path is, asking the filesystem only the first time.
-    ///
-    /// `None` means that nothing exists at that path.
-    ///
-    /// The answer is only trusted for [`PATH_TTL`]: after that the path
-    /// is looked up again, so a file that appears — or disappears — while
-    /// the user is typing is picked up.
-    ///
-    /// `now` is the time of the keystroke. It is passed in rather than
-    /// read here so that the whole keystroke shares one clock reading,
-    /// and so that the expiry can be tested without waiting for it.
     fn lookup(&mut self, path: &[u8], now: Instant) -> Option<PathKind> {
-        if let Some(entry) = self.entries.iter_mut().find(|e| &*e.path == path) {
-            if now.duration_since(entry.looked_up) < PATH_TTL {
-                // The answer is fresh enough to be trusted.
-                return entry.kind;
+        if let Some((kind, looked_up)) = self.entries.get_mut(path) {
+            if now.duration_since(*looked_up) < PATH_TTL {
+                return *kind;
             }
-            // The answer is too old to be trusted: the file may have been
-            // created or deleted since it was made.
-            let kind = stat_path(path);
-            entry.kind = kind;
-            entry.looked_up = now;
-            return kind;
+            let fresh = stat_path(path);
+            *kind = fresh;
+            *looked_up = now;
+            return fresh;
         }
         let kind = stat_path(path);
         if self.entries.len() >= MAX_CACHED_PATHS {
-            self.entries.clear();
+            // Evict expired entries first so hot entries remain cached.
+            self.entries
+                .retain(|_, (_, ts)| now.duration_since(*ts) < PATH_TTL);
+            if self.entries.len() >= MAX_CACHED_PATHS {
+                // Still full: drop the oldest quarter.
+                let drop_count = MAX_CACHED_PATHS / 4;
+                let mut oldest: Vec<(Box<[u8]>, Instant)> = self
+                    .entries
+                    .iter()
+                    .map(|(k, (_, ts))| (k.clone(), *ts))
+                    .collect();
+                oldest.sort_unstable_by_key(|(_, ts)| *ts);
+                for (k, _) in oldest.into_iter().take(drop_count) {
+                    self.entries.remove(&k);
+                }
+            }
         }
-        self.entries.push(PathEntry {
-            path: Box::from(path),
-            kind,
-            looked_up: now,
-        });
+        self.entries.insert(Box::from(path), (kind, now));
         kind
     }
 }
@@ -1350,6 +1450,10 @@ struct Scratch {
     /// the keystroke path does not allocate — and so that the answers do
     /// not outlive the call they belong to.
     command_answers: CommandAnswers,
+    /// Reused UTF-8 offset map for the fused autosuggest path.
+    offsets: Vec<u32>,
+    /// Reused NUL-terminated buffer for `_zsh_pulse_autosuggestion`.
+    ghost_buf: Vec<u8>,
 }
 
 impl Scratch {
@@ -1360,6 +1464,8 @@ impl Scratch {
             line_len: 0,
             too_long: false,
             command_answers: CommandAnswers::new(),
+            offsets: Vec::new(),
+            ghost_buf: Vec::new(),
         }
     }
 
@@ -1517,8 +1623,36 @@ pub unsafe extern "C" fn highlight_builtin(
             return if api.is_menu_active() { 0 } else { 1 };
         }
 
+        if has_argument(args, b"--has-native-cmd-lookup") {
+            return if api.has_native_cmd_lookup() { 0 } else { 1 };
+        }
+
+        if has_argument(args, b"--is-cmd-index-ready") {
+            #[cfg(any(
+                feature = "autocomplete",
+                feature = "history",
+                feature = "history-navigation"
+            ))]
+            return if engine().is_path_executable(b"").is_some() {
+                0
+            } else {
+                1
+            };
+            #[cfg(not(any(
+                feature = "autocomplete",
+                feature = "history",
+                feature = "history-navigation"
+            )))]
+            return 1;
+        }
+
+        if has_argument(args, b"--skip-if-menu-active") && api.is_menu_active() {
+            return 2;
+        }
+
         // Only the ZLE hook asks for the highlights to be published.
         let publish = wants_regions(args);
+        let native_cmd = has_argument(args, NATIVE_CMD_ARGUMENT);
 
         if wants_reset(args) {
             // A new line is starting: zsh has emptied the display array, so
@@ -1550,15 +1684,13 @@ pub unsafe extern "C" fn highlight_builtin(
             // single static unmetafied buffer.
             (bytes, guard.read_buffer(api, want_whole))
         };
-        let buffer_len = guard.line_len;
+        let line_len = guard.line_len;
         let too_long = guard.too_long;
-        // The line as zsh has it: the whole of it for a line that is too
-        // long to highlight, the scratch's copy otherwise.
-        let line: &[u8] = whole.as_deref().unwrap_or(&guard.buffer);
 
         if *debug_enabled() {
+            let line: &[u8] = whole.as_deref().unwrap_or(&guard.buffer);
             debug(&format!(
-                "read BUFFER={:?} ({buffer_len} bytes) CURSOR={cursor:?}",
+                "read BUFFER={:?} ({line_len} bytes) CURSOR={cursor:?}",
                 String::from_utf8_lossy(line)
             ));
         }
@@ -1580,37 +1712,41 @@ pub unsafe extern "C" fn highlight_builtin(
                 too_long,
                 publish,
                 &guard.command_answers,
+                native_cmd,
             );
         }
 
         #[cfg(feature = "autocomplete")]
         if wants_autosuggest(args) {
-            let cwd = api
-                .get_param_string(c"PWD")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
-                });
-            let home = api
-                .get_param_string(c"HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from("/home"));
+            #[cfg(any(feature = "history", feature = "history-navigation"))]
+            engine().ensure_history_loaded_once(|| {
+                api.get_param_string(c"HISTFILE")
+                    .map(std::path::PathBuf::from)
+            });
+
             let c_val = cursor.unwrap_or(0).max(0);
             let cursor_idx = if guard.buffer.is_ascii() {
                 usize::try_from(c_val).unwrap_or(0).min(guard.buffer.len())
             } else {
-                let mut offsets = Vec::new();
-                highlight::char_offsets_into(&mut offsets, &guard.buffer);
+                let Scratch {
+                    buffer, offsets, ..
+                } = &mut *guard;
+                highlight::char_offsets_into(offsets, buffer);
                 offsets
                     .partition_point(|&chars| (chars as i64) < c_val)
-                    .min(guard.buffer.len())
+                    .min(buffer.len())
             };
-            let ghost = engine().autosuggest(&guard.buffer, cursor_idx, cwd, home);
-            let ghost_cstr = match ghost {
-                Some(ref s) => std::ffi::CString::new(s.as_bytes()).unwrap_or_default(),
-                None => std::ffi::CString::default(),
-            };
-            api.set_param_string(c"_zsh_pulse_autosuggestion", &ghost_cstr);
+            let ghost = engine().autosuggest_history(&guard.buffer, cursor_idx);
+            guard.ghost_buf.clear();
+            if let Some(ref s) = ghost {
+                if !s.as_bytes().contains(&0) {
+                    guard.ghost_buf.extend_from_slice(s.as_bytes());
+                }
+            }
+            guard.ghost_buf.push(0);
+            if let Ok(cstr) = std::ffi::CStr::from_bytes_with_nul(&guard.ghost_buf) {
+                api.set_param_string(c"_zsh_pulse_autosuggestion", cstr);
+            }
         }
 
         // Write-back proof. Writing a zsh parameter is currently UNSAFE on
@@ -1622,6 +1758,7 @@ pub unsafe extern "C" fn highlight_builtin(
         //
         // Gated off by default so nothing unsafe runs in a normal shell.
         if *echo_enabled() {
+            let line: &[u8] = whole.as_deref().unwrap_or(&guard.buffer);
             let value = std::ffi::CString::new(format!(
                 "{revision}:{}:{}",
                 cursor.unwrap_or_default(),
@@ -1644,6 +1781,11 @@ const REGION_ARGUMENT: &[u8] = b"--region-highlight";
 /// otherwise a recalled command, whose text matches the cached one, would be
 /// drawn with no highlighting at all.
 const RESET_ARGUMENT: &[u8] = b"--reset";
+
+/// The argument that asks the module to resolve commands directly via Zsh's
+/// internal hash tables (`cmdnamtab`, `aliastab`, `shfunctab`, `builtintab`,
+/// `reswdtab`, `sufaliastab`) instead of requiring Zsh-side word splitting.
+const NATIVE_CMD_ARGUMENT: &[u8] = b"--native-cmd";
 
 /// The most bytes the answer words may take together.
 ///

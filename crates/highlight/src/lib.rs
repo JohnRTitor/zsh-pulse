@@ -86,7 +86,9 @@ pub enum StyleId {
 }
 
 pub mod bracket;
+pub mod chroma;
 pub use bracket::{BracketAnalysis, BracketPair, analyze_brackets, bracket_spans};
+pub use chroma::{NoSubcommands, SubcommandLookup, apply_chromas};
 
 impl StyleId {
     /// The style a token of this kind is given.

@@ -1,8 +1,30 @@
 //! Completion and autosuggestion builtin: `zsh-pulse-complete`.
 
+use std::sync::Mutex;
 use zsh_abi::{guard, raw::CStr};
 
 use crate::{char_offsets_into, engine, zsh};
+
+/// Reusable scratch buffers for `zsh-pulse-complete --autosuggest`.
+struct CompleteScratch {
+    buffer: Vec<u8>,
+    cursor_bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    ghost_buf: Vec<u8>,
+}
+
+impl CompleteScratch {
+    const fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            cursor_bytes: Vec::new(),
+            offsets: Vec::new(),
+            ghost_buf: Vec::new(),
+        }
+    }
+}
+
+static COMPLETE_SCRATCH: Mutex<CompleteScratch> = Mutex::new(CompleteScratch::new());
 
 /// The completion builtin name: `zsh-pulse-complete`.
 pub static BUILTIN_COMPLETE: CStr = CStr::new(c"zsh-pulse-complete");
@@ -35,6 +57,13 @@ pub unsafe extern "C" fn complete_builtin(
         let mut autosuggest_only = false;
         let mut history_only = false;
         let mut paths_only = false;
+        let mut refresh_history = false;
+        let mut index_path = false;
+        let mut cache_clear = false;
+        let mut cache_narrow = false;
+        let mut cache_store_file: Option<std::path::PathBuf> = None;
+        let mut set_cwd = false;
+        let mut record_exit: Option<i32> = None;
 
         if !args.is_null() {
             // Safety: args is handed directly by zsh to the builtin handler.
@@ -65,8 +94,206 @@ pub unsafe extern "C" fn complete_builtin(
                     history_only = true;
                 } else if bytes == b"--paths-only" {
                     paths_only = true;
+                } else if bytes == b"--refresh-history" {
+                    refresh_history = true;
+                } else if bytes == b"--index-path" {
+                    index_path = true;
+                } else if bytes == b"--cache-clear" {
+                    cache_clear = true;
+                } else if bytes == b"--cache-narrow" {
+                    cache_narrow = true;
+                } else if bytes == b"--set-cwd" {
+                    set_cwd = true;
+                } else if let Some(rc) = bytes.strip_prefix(b"--record-history=") {
+                    if let Ok(s) = std::str::from_utf8(rc) {
+                        record_exit = s.parse::<i32>().ok();
+                    }
+                } else if let Some(p) = bytes.strip_prefix(b"--cache-store=") {
+                    if let Ok(s) = std::str::from_utf8(p) {
+                        cache_store_file = Some(std::path::PathBuf::from(s));
+                    }
                 }
             }
+        }
+
+        if cache_clear {
+            engine().clear_completion_cache();
+            return 0;
+        }
+
+        if set_cwd {
+            #[cfg(any(feature = "history", feature = "history-navigation"))]
+            if let Some(pwd) = api.get_param_string(c"PWD") {
+                engine().set_current_cwd(pwd.into_bytes());
+            }
+            return 0;
+        }
+
+        if let Some(exit_code) = record_exit {
+            #[cfg(any(feature = "history", feature = "history-navigation"))]
+            {
+                let mut cmd = Vec::new();
+                let _ = api.read_param_bytes(c"_ZSH_PULSE_LAST_CMD", &mut cmd);
+                let cwd = api
+                    .get_param_string(c"PWD")
+                    .map(String::into_bytes)
+                    .unwrap_or_default();
+                if !cmd.is_empty() {
+                    engine().record_history_entry(cmd, cwd, exit_code);
+                }
+            }
+            return 0;
+        }
+
+        if index_path {
+            if let Some(path_env) = api.get_param_string(c"PATH") {
+                engine().ensure_command_index(path_env.as_bytes());
+            }
+            return 0;
+        }
+
+        // Store NUL-delimited REC stream from the async zpty worker into Rust cache
+        // AND passively feed the dynamic SubcommandRegistry (zero extra forks/queries).
+        if let Some(reply_path) = cache_store_file {
+            if let Ok(data) = std::fs::read(&reply_path) {
+                let cwd = api
+                    .get_param_string(c"PWD")
+                    .map(String::into_bytes)
+                    .unwrap_or_default();
+                let mut ctx_buf = Vec::new();
+                let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_CTX", &mut ctx_buf);
+                let mut widx_scratch = Vec::new();
+                let widx = api
+                    .read_param_i64(c"_ZSH_PULSE_TA_CACHE_WIDX", &mut widx_scratch)
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let (items, groups) = parse_rec_stream(&data);
+                if !items.is_empty() {
+                    engine().cache_completions(cwd, ctx_buf.clone(), widx, items);
+                }
+                if !groups.is_empty() {
+                    let wrapper_refs = crate::extra_wrappers();
+                    if let Some((cmd, parents)) =
+                        completion::parse_command_and_parents(&ctx_buf, wrapper_refs)
+                    {
+                        let path_env = api.get_param_string(c"PATH").map(String::into_bytes);
+                        let mut learned = false;
+                        for grp in &groups {
+                            if engine().learn_subcommands(
+                                &cmd,
+                                &parents,
+                                grp,
+                                path_env.as_deref(),
+                            ) {
+                                learned = true;
+                            }
+                        }
+                        if learned {
+                            engine().save_subcommands_async();
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
+        // Fast fuzzy narrowing against the cached native compsys batch (< 10 us).
+        if cache_narrow {
+            let mut scratch = COMPLETE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_CTX", &mut scratch.buffer);
+            let mut widx_scratch = Vec::new();
+            let widx = api
+                .read_param_i64(c"_ZSH_PULSE_TA_CACHE_WIDX", &mut widx_scratch)
+                .unwrap_or(0)
+                .max(0) as usize;
+            let mut query = Vec::new();
+            let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_QUERY", &mut query);
+            let cwd = api
+                .get_param_string(c"PWD")
+                .map(String::into_bytes)
+                .unwrap_or_default();
+            let Some(hits) = engine().narrow_cached_completions(
+                &cwd,
+                &scratch.buffer,
+                widx,
+                &query,
+                max_candidates,
+            ) else {
+                return 1;
+            };
+            let mut match_cstrs = Vec::with_capacity(hits.len());
+            let mut desc_cstrs = Vec::with_capacity(hits.len());
+            for item in &hits {
+                if let Ok(m) = std::ffi::CString::new(item.value.as_bytes()) {
+                    let d = std::ffi::CString::new(item.display.as_bytes()).unwrap_or_default();
+                    match_cstrs.push(m);
+                    desc_cstrs.push(d);
+                }
+            }
+            let match_refs: Vec<&std::ffi::CStr> = match_cstrs.iter().map(|c| c.as_c_str()).collect();
+            let desc_refs: Vec<&std::ffi::CStr> = desc_cstrs.iter().map(|c| c.as_c_str()).collect();
+            api.set_param_array(c"_zsh_pulse_matches", &match_refs);
+            api.set_param_array(c"_zsh_pulse_descriptions", &desc_refs);
+            return 0;
+        }
+
+        // Explicit history refresh (called from precmd/line-init, never on keystrokes).
+        if refresh_history {
+            #[cfg(any(feature = "history", feature = "history-navigation"))]
+            if let Some(hf) = histfile_arg {
+                engine().refresh_history_async(hf);
+            } else if let Some(hf_str) = api.get_param_string(c"HISTFILE") {
+                engine().refresh_history_async(std::path::PathBuf::from(hf_str));
+            }
+            return 0;
+        }
+
+        // Fast zero-I/O, reused-buffer autosuggestion path.
+        #[cfg(feature = "autocomplete")]
+        if autosuggest_only {
+            #[cfg(any(feature = "history", feature = "history-navigation"))]
+            engine().ensure_history_loaded_once(|| {
+                histfile_arg
+                    .or_else(|| api.get_param_string(c"HISTFILE").map(std::path::PathBuf::from))
+            });
+
+            let mut scratch = COMPLETE_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            let cursor = api
+                .read_param_i64(c"CURSOR", &mut scratch.cursor_bytes)
+                .unwrap_or(0);
+            let _ = api.read_param_bytes(c"BUFFER", &mut scratch.buffer);
+            let c_val = cursor.max(0);
+            let cursor_idx = if scratch.buffer.is_ascii() {
+                usize::try_from(c_val)
+                    .unwrap_or(0)
+                    .min(scratch.buffer.len())
+            } else {
+                let CompleteScratch {
+                    buffer, offsets, ..
+                } = &mut *scratch;
+                char_offsets_into(offsets, buffer);
+                offsets
+                    .partition_point(|&chars| (chars as i64) < c_val)
+                    .min(buffer.len())
+            };
+
+            let ghost = engine().autosuggest_history(&scratch.buffer, cursor_idx);
+            scratch.ghost_buf.clear();
+            if let Some(ref s) = ghost {
+                if !s.as_bytes().contains(&0) {
+                    scratch.ghost_buf.extend_from_slice(s.as_bytes());
+                }
+            }
+            scratch.ghost_buf.push(0);
+            if let Ok(cstr) = std::ffi::CStr::from_bytes_with_nul(&scratch.ghost_buf) {
+                api.set_param_string(c"_zsh_pulse_autosuggestion", cstr);
+            }
+            return 0;
+        }
+
+        #[cfg(not(feature = "autocomplete"))]
+        if autosuggest_only {
+            return 0;
         }
 
         let mut buffer = Vec::new();
@@ -105,22 +332,6 @@ pub unsafe extern "C" fn complete_builtin(
 
         #[cfg(not(any(feature = "history", feature = "history-navigation")))]
         let _ = histfile_arg;
-
-        #[cfg(feature = "autocomplete")]
-        if autosuggest_only {
-            let ghost = engine().autosuggest(&buffer, cursor_idx, cwd, home);
-            let ghost_cstr = match ghost {
-                Some(ref s) => std::ffi::CString::new(s.as_bytes()).unwrap_or_default(),
-                None => std::ffi::CString::default(),
-            };
-            api.set_param_string(c"_zsh_pulse_autosuggestion", &ghost_cstr);
-            return 0;
-        }
-
-        #[cfg(not(feature = "autocomplete"))]
-        if autosuggest_only {
-            return 0;
-        }
 
         let outcome = {
             #[cfg(any(feature = "history", feature = "history-navigation"))]
@@ -189,4 +400,148 @@ pub unsafe extern "C" fn complete_builtin(
 
         0
     })
+}
+
+/// Check whether a `compadd` option token carries `-f` (file completion),
+/// accounting for combined short flags like `-fQ` or `-Qf`.
+fn opt_has_file_flag(opt: &[u8]) -> bool {
+    if opt == b"-f" {
+        return true;
+    }
+    if opt.len() < 2 || opt[0] != b'-' || opt[1] == b'-' {
+        return false;
+    }
+    for &b in &opt[1..] {
+        // Stop scanning at flags that consume the remainder of the token as an argument.
+        if matches!(
+            b,
+            b'P' | b'S'
+                | b'p'
+                | b's'
+                | b'i'
+                | b'I'
+                | b'd'
+                | b'J'
+                | b'V'
+                | b'X'
+                | b'x'
+                | b'r'
+                | b'R'
+                | b'W'
+                | b'F'
+                | b'M'
+                | b'E'
+                | b'O'
+                | b'D'
+                | b'A'
+        ) {
+            return false;
+        }
+        if b == b'f' {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse NUL-delimited `REC` records written by `_zsh_pulse_ta_record_compadd`
+/// into both cached completion items (capped at 512) and raw `RecGroup` records
+/// for passive subcommand learning.
+fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion::RecGroup>) {
+    let mut fields = data.split(|&b| b == 0);
+    let mut items = Vec::new();
+    let mut groups = Vec::new();
+    while let Some(tag) = fields.next() {
+        if tag.is_empty() {
+            continue;
+        }
+        if tag != b"REC" {
+            break;
+        }
+        let n_opts: usize = fields
+            .next()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut group = String::new();
+        let mut tag_name = String::new();
+        let mut has_files_opt = false;
+        let mut expect_kind: u8 = 0; // 1 = -X/-x heading, 2 = -J/-V tag
+        for _ in 0..n_opts {
+            let Some(opt) = fields.next() else {
+                return (items, groups);
+            };
+            match expect_kind {
+                1 => {
+                    group = String::from_utf8_lossy(opt).into_owned();
+                    expect_kind = 0;
+                    continue;
+                }
+                2 => {
+                    tag_name = String::from_utf8_lossy(opt).into_owned();
+                    expect_kind = 0;
+                    continue;
+                }
+                _ => {}
+            }
+            if opt == b"-X" || opt == b"-x" {
+                expect_kind = 1;
+            } else if opt == b"-J" || opt == b"-V" {
+                expect_kind = 2;
+            } else if let Some(rest) = opt.strip_prefix(b"-X").or_else(|| opt.strip_prefix(b"-x")) {
+                group = String::from_utf8_lossy(rest).into_owned();
+            } else if let Some(rest) = opt.strip_prefix(b"-J").or_else(|| opt.strip_prefix(b"-V")) {
+                tag_name = String::from_utf8_lossy(rest).into_owned();
+            } else if opt_has_file_flag(opt) {
+                has_files_opt = true;
+            }
+        }
+        let disp_flag = fields.next().unwrap_or(&[]);
+        let has_disp = !disp_flag.is_empty();
+        let n_disp: usize = fields
+            .next()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut disps = Vec::with_capacity(n_disp.min(128));
+        for _ in 0..n_disp {
+            let Some(d) = fields.next() else {
+                return (items, groups);
+            };
+            disps.push(String::from_utf8_lossy(d).into_owned());
+        }
+        let n_matches: usize = fields
+            .next()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut rec_matches = Vec::with_capacity(n_matches.min(300));
+        for idx in 0..n_matches {
+            let Some(m) = fields.next() else {
+                return (items, groups);
+            };
+            let value = String::from_utf8_lossy(m).into_owned();
+            if items.len() < 512 {
+                let display = disps.get(idx).cloned().unwrap_or_else(|| value.clone());
+                items.push(completion::CachedItem {
+                    value: value.clone(),
+                    display,
+                    group: group.clone(),
+                });
+            }
+            if rec_matches.len() <= 300 {
+                rec_matches.push(value);
+            }
+        }
+        if !rec_matches.is_empty() {
+            groups.push(completion::RecGroup {
+                heading: group,
+                tag: tag_name,
+                has_files_opt,
+                has_disp,
+                matches: rec_matches,
+            });
+        }
+    }
+    (items, groups)
 }

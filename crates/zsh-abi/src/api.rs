@@ -80,6 +80,139 @@ pub type ZAllocFn = unsafe extern "C" fn(usize) -> *mut core::ffi::c_void;
 /// allocator (`zsh-src/Src/string.c:62`).
 pub type ZTrdupFn = unsafe extern "C" fn(*const c_char) -> ZshString;
 
+/// `HashNode gethashnode2(HashTable ht, const char *nam)`.
+pub type GetHashNode2Fn =
+    unsafe extern "C" fn(*mut core::ffi::c_void, *const c_char) -> *mut crate::raw::HashNode;
+
+/// Zsh `DISABLED` flag on `struct hashnode.flags` (`zsh-src/Src/zsh.h`).
+const HASH_DISABLED: c_int = 1 << 0;
+/// Zsh `ALIAS_GLOBAL` flag on `struct alias.node.flags` (`zsh-src/Src/zsh.h`).
+const ALIAS_GLOBAL: c_int = 1 << 1;
+
+/// Result of classifying a command word directly via Zsh's internal hash tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCmdKind {
+    Known,
+    Unknown,
+    Reserved,
+    GlobalAlias,
+}
+
+/// Optional handles to Zsh's command hash tables for O(1) in-process lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct CmdTables {
+    pub gethashnode2: GetHashNode2Fn,
+    pub reswdtab: *mut *mut core::ffi::c_void,
+    pub aliastab: *mut *mut core::ffi::c_void,
+    pub shfunctab: *mut *mut core::ffi::c_void,
+    pub builtintab: *mut *mut core::ffi::c_void,
+    pub cmdnamtab: *mut *mut core::ffi::c_void,
+    pub sufaliastab: Option<*mut *mut core::ffi::c_void>,
+}
+
+// SAFETY: Zsh hash tables are global process symbols only ever accessed on the
+// single interactive ZLE main thread via `Api` (which is itself only called on
+// that thread).
+unsafe impl Send for CmdTables {}
+unsafe impl Sync for CmdTables {}
+
+impl CmdTables {
+    /// Resolve all required command-table symbols, or `None` if unavailable.
+    ///
+    /// # Safety
+    /// Must be called inside the zsh process.
+    unsafe fn resolve() -> Option<Self> {
+        unsafe {
+            let gethashnode2 = fn_ptr::<GetHashNode2Fn>(crate::raw::zsh::GETHASHNODE2)?;
+            let reswdtab =
+                crate::raw::dl::lookup_global(crate::raw::zsh::RESWDTAB)?.cast::<*mut _>();
+            let aliastab =
+                crate::raw::dl::lookup_global(crate::raw::zsh::ALIASTAB)?.cast::<*mut _>();
+            let shfunctab =
+                crate::raw::dl::lookup_global(crate::raw::zsh::SHFUNCTAB)?.cast::<*mut _>();
+            let builtintab =
+                crate::raw::dl::lookup_global(crate::raw::zsh::BUILTINTAB)?.cast::<*mut _>();
+            let cmdnamtab =
+                crate::raw::dl::lookup_global(crate::raw::zsh::CMDNAMTAB)?.cast::<*mut _>();
+            let sufaliastab = crate::raw::dl::lookup_global(crate::raw::zsh::SUFALIASTAB)
+                .map(|p| p.cast::<*mut _>());
+            Some(Self {
+                gethashnode2,
+                reswdtab,
+                aliastab,
+                shfunctab,
+                builtintab,
+                cmdnamtab,
+                sufaliastab,
+            })
+        }
+    }
+
+    /// Look up `name` (NUL-terminated) in a single hash table, returning the
+    /// `HashNode` pointer only if present and not `DISABLED`.
+    #[inline]
+    unsafe fn lookup_enabled(
+        &self,
+        tab_global: *mut *mut core::ffi::c_void,
+        name: *const c_char,
+    ) -> Option<*mut crate::raw::HashNode> {
+        let ht = unsafe { *tab_global };
+        if ht.is_null() {
+            return None;
+        }
+        let node = unsafe { (self.gethashnode2)(ht, name) };
+        if node.is_null() {
+            return None;
+        }
+        let flags = unsafe { (*node).flags };
+        if (flags & HASH_DISABLED) != 0 {
+            return None;
+        }
+        Some(node)
+    }
+
+    /// Classify an unquoted command word directly using Zsh's own hash tables.
+    ///
+    /// # Safety
+    /// Must be called on the ZLE main thread inside zsh.
+    #[inline]
+    pub unsafe fn classify(&self, word: &std::ffi::CStr) -> NativeCmdKind {
+        let ptr = word.as_ptr();
+        let bytes = word.to_bytes();
+        if bytes.is_empty() {
+            return NativeCmdKind::Unknown;
+        }
+        unsafe {
+            if self.lookup_enabled(self.reswdtab, ptr).is_some() {
+                return NativeCmdKind::Reserved;
+            }
+            if let Some(node) = self.lookup_enabled(self.aliastab, ptr) {
+                let flags = (*node).flags;
+                if (flags & ALIAS_GLOBAL) != 0 {
+                    return NativeCmdKind::GlobalAlias;
+                }
+                return NativeCmdKind::Known;
+            }
+            if self.lookup_enabled(self.shfunctab, ptr).is_some()
+                || self.lookup_enabled(self.builtintab, ptr).is_some()
+                || self.lookup_enabled(self.cmdnamtab, ptr).is_some()
+            {
+                return NativeCmdKind::Known;
+            }
+            if let Some(suftab) = self.sufaliastab {
+                if let Some(dot) = bytes.iter().rposition(|&b| b == b'.') {
+                    // `ptr + dot + 1` points at the NUL-terminated suffix after the last `.`.
+                    let ext = ptr.add(dot + 1);
+                    if self.lookup_enabled(suftab, ext).is_some() {
+                        return NativeCmdKind::Known;
+                    }
+                }
+            }
+        }
+        NativeCmdKind::Unknown
+    }
+}
+
 /// Look up a zsh symbol and reinterpret it as `F`.
 ///
 /// # Safety
@@ -186,6 +319,8 @@ pub struct Api {
     pub zalloc: ZAllocFn,
     /// `ztrdup` — permanent string duplication.
     pub ztrdup: ZTrdupFn,
+    /// Optional direct handles to Zsh's command hash tables.
+    pub cmd_tables: Option<CmdTables>,
 }
 
 impl Api {
@@ -219,6 +354,9 @@ impl Api {
                 // Optional: a missing `getaparam` must not stop the module
                 // from loading, so this one is not unwrapped with `?`.
                 getaparam: fn_ptr(GETAPARAM),
+                // Optional: direct command hash-table lookup eliminates
+                // per-keystroke Zsh word splitting when exported.
+                cmd_tables: CmdTables::resolve(),
             })
         }
     }
@@ -251,6 +389,22 @@ impl Api {
         // Safety: caller guarantees zsh context (via Api::resolve) and a valid literal CStr.
         let p = unsafe { (self.getsparam)(c"WIDGET".as_ptr() as *mut c_char) };
         !p.is_null()
+    }
+
+    /// Whether direct in-process Zsh command hash-table lookup is available.
+    #[inline]
+    pub fn has_native_cmd_lookup(&self) -> bool {
+        self.cmd_tables.is_some()
+    }
+
+    /// Classify an unquoted command word directly using Zsh's internal hash tables.
+    /// Returns `None` if direct table lookup is unavailable on this Zsh build.
+    #[inline]
+    pub fn classify_command(&self, word: &std::ffi::CStr) -> Option<NativeCmdKind> {
+        let tables = self.cmd_tables.as_ref()?;
+        // SAFETY: `Api` is only constructed inside the zsh process and invoked
+        // on the main ZLE thread.
+        Some(unsafe { tables.classify(word) })
     }
 
     /// Whether menu selection or completion is currently active in ZLE.

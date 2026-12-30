@@ -12,6 +12,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
+pub mod cmd_index;
+pub mod lscolors;
+pub mod subcommands;
+
+pub use cache::{CachedItem, CompletionCache};
+pub use cmd_index::CommandIndex;
+pub use lscolors::LsColors;
+pub use subcommands::{RecGroup, SubcommandRegistry, parse_command_and_parents};
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,7 +38,7 @@ pub struct HistoryIndex;
 pub const MAX_UNFILTERED_DIR_SCAN: usize = 128;
 
 /// Maximum entries to inspect when prefix is filtered.
-pub const MAX_FILTERED_DIR_SCAN: usize = 100_000;
+pub const MAX_FILTERED_DIR_SCAN: usize = 1_024;
 
 /// Maximum filesystem matches to return.
 pub const MAX_FS_MATCHES: usize = 64;
@@ -206,7 +216,7 @@ pub fn complete_filesystem(ctx: &CompletionContext) -> Vec<Candidate> {
             continue;
         }
 
-        let is_match = if file_prefix.is_empty() {
+        let is_prefix = if file_prefix.is_empty() {
             true
         } else if name_str.len() >= file_prefix.len() {
             name_str.as_bytes()[..file_prefix.len()].eq_ignore_ascii_case(file_prefix.as_bytes())
@@ -214,7 +224,16 @@ pub fn complete_filesystem(ctx: &CompletionContext) -> Vec<Candidate> {
             false
         };
 
-        if !is_match {
+        let fuzzy_score = if is_prefix {
+            None
+        } else {
+            ranking::fuzzy_match(
+                file_prefix.to_ascii_lowercase().as_bytes(),
+                name_str.as_bytes(),
+            )
+        };
+
+        if !is_prefix && fuzzy_score.is_none() {
             continue;
         }
 
@@ -246,12 +265,17 @@ pub fn complete_filesystem(ctx: &CompletionContext) -> Vec<Candidate> {
 
         let desc = if is_dir { "dir" } else { "file" };
 
-        let score = if is_dir { 10 } else { 0 }
-            + if name_str.starts_with(&file_prefix) {
-                50
-            } else {
-                20
-            };
+        let score = if let Some(fs_score) = fuzzy_score {
+            // Rank fuzzy matches below exact/case-insensitive prefix matches.
+            fs_score.min(15) + if is_dir { 2 } else { 0 }
+        } else {
+            100 + if is_dir { 10 } else { 0 }
+                + if name_str.starts_with(&file_prefix) {
+                    50
+                } else {
+                    20
+                }
+        };
 
         matches.push(Candidate {
             value,
@@ -512,6 +536,46 @@ pub fn complete_paths(ctx: &CompletionContext, max_candidates: usize) -> Complet
     }
 }
 
+/// Compute only the inline autosuggestion from in-memory history.
+///
+/// Strictly zero filesystem I/O and zero allocations on miss: never invokes
+/// `complete_filesystem()` or `fs::read_dir()`. Intended for the interactive
+/// keystroke hot path.
+pub fn autosuggest_only(
+    line: &[u8],
+    cursor: usize,
+    history: Option<&HistoryIndex>,
+) -> Option<String> {
+    autosuggest_with_context(line, cursor, history, None, None)
+}
+
+/// Context-aware variant of [`autosuggest_only`] factoring in cached `$PWD`
+/// and the previous command executed in this session.
+pub fn autosuggest_with_context(
+    line: &[u8],
+    cursor: usize,
+    history: Option<&HistoryIndex>,
+    cwd: Option<&[u8]>,
+    prev_cmd: Option<&[u8]>,
+) -> Option<String> {
+    if line.is_empty() || cursor < line.len() {
+        return None;
+    }
+    #[cfg(feature = "history")]
+    if let Some(hist) = history {
+        if let Some(full_cmd) = hist.find_best_prefix(line, cwd, prev_cmd) {
+            if let Ok(full_str) = std::str::from_utf8(full_cmd) {
+                if full_str.len() > cursor && full_str.is_char_boundary(cursor) {
+                    return Some(full_str[cursor..].to_string());
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "history"))]
+    let _ = (history, cwd, prev_cmd);
+    None
+}
+
 /// Calculate the ghost text suffix to display after cursor.
 fn compute_autosuggestion(
     ctx: &CompletionContext,
@@ -648,10 +712,27 @@ mod tests {
         if !store.is_dir() {
             return;
         }
+        // Pick a prefix that actually exists in the first few entries of /nix/store
+        // so this test is portable across Nix machines.
+        let mut prefix = String::new();
+        if let Ok(rd) = std::fs::read_dir(&store) {
+            for entry in rd.flatten().take(16) {
+                let name = entry.file_name();
+                if let Some(s) = name.to_str() {
+                    if s.len() >= 4 && !s.starts_with('.') {
+                        prefix = s[..4].to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        if prefix.is_empty() {
+            return;
+        }
         let cwd = PathBuf::from("/tmp");
         let home = PathBuf::from("/home");
-        let line = b"ls /nix/store/m3y7";
-        let ctx = CompletionContext::new(line, line.len(), cwd, home);
+        let line = format!("ls /nix/store/{prefix}");
+        let ctx = CompletionContext::new(line.as_bytes(), line.len(), cwd, home);
         let start = std::time::Instant::now();
         let candidates = complete_filesystem(&ctx);
         let elapsed = start.elapsed();
@@ -662,7 +743,24 @@ mod tests {
             "completion on /nix/store took too long: {:?}",
             elapsed
         );
-        assert!(!candidates.is_empty(), "expected match for /nix/store/m3y7");
+        assert!(
+            !candidates.is_empty(),
+            "expected match for /nix/store/{prefix}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "history")]
+    fn autosuggest_only_never_touches_filesystem_and_requires_end_of_line() {
+        let history = HistoryIndex::from_bytes(b"echo hello world\n");
+        assert_eq!(
+            autosuggest_only(b"echo h", 6, Some(&history)),
+            Some("ello world".to_string())
+        );
+        // Cursor not at end of line -> suppressed.
+        assert_eq!(autosuggest_only(b"echo h", 3, Some(&history)), None);
+        // Non-matching prefix in history -> None (must not suggest files from cwd).
+        assert_eq!(autosuggest_only(b"Cargo", 5, Some(&history)), None);
     }
 
     #[test]

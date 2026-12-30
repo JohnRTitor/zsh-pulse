@@ -149,6 +149,15 @@ pub mod zsh {
     /// Optional: the module can work without it, by replacing the whole
     /// `region_highlight` array instead of merging into it.
     pub const GETAPARAM: &str = "getaparam";
+
+    // Optional hash-table symbols for zero-fork in-process command lookup.
+    pub const GETHASHNODE2: &str = "gethashnode2";
+    pub const CMDNAMTAB: &str = "cmdnamtab";
+    pub const ALIASTAB: &str = "aliastab";
+    pub const SHFUNCTAB: &str = "shfunctab";
+    pub const BUILTINTAB: &str = "builtintab";
+    pub const RESWDTAB: &str = "reswdtab";
+    pub const SUFALIASTAB: &str = "sufaliastab";
 }
 
 /// `dlopen`/`dlsym`, declared locally so this crate has **no dependencies**.

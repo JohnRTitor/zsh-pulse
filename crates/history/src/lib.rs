@@ -30,6 +30,12 @@ pub struct HistoryEntry {
     pub timestamp: Option<u64>,
     /// The raw command bytes.
     pub command: Vec<u8>,
+    /// Working directory where the command ran (populated for live session entries).
+    pub cwd: Option<Vec<u8>>,
+    /// Immediately preceding command (populated for live session entries).
+    pub prev_cmd: Option<Vec<u8>>,
+    /// Exit code of the command (populated for live session entries).
+    pub exit_code: Option<i32>,
 }
 
 /// An indexed collection of shell history entries.
@@ -233,6 +239,92 @@ impl HistoryIndex {
         }
     }
 
+    /// Record a live command executed in the current session with context metadata.
+    ///
+    /// Makes the command immediately available for autosuggestions and `Ctrl-R`
+    /// even when `SHARE_HISTORY` / `INC_APPEND_HISTORY` are disabled.
+    pub fn record(
+        &mut self,
+        command: Vec<u8>,
+        cwd: Option<Vec<u8>>,
+        prev_cmd: Option<Vec<u8>>,
+        exit_code: Option<i32>,
+    ) {
+        let mut cmd = command;
+        while cmd
+            .last()
+            .is_some_and(|&b| b == b'\r' || b == b'\n' || b == b' ' || b == b'\t')
+        {
+            cmd.pop();
+        }
+        if cmd.is_empty() {
+            return;
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs());
+        self.unique_reverse.retain(|e| e != &cmd);
+        self.unique_reverse.insert(0, cmd.clone());
+        self.entries.push(HistoryEntry {
+            timestamp,
+            command: cmd,
+            cwd,
+            prev_cmd,
+            exit_code,
+        });
+    }
+
+    /// Context-aware prefix suggestion scoring (Fish + `atuin` + `match_prev_cmd`).
+    ///
+    /// Scans at most the latest 4,096 entries so worst-case latency stays
+    /// strictly bounded even on 100k+ entry histories. Boosts matches from the
+    /// same `$PWD` and after the same previous command, and skips failed commands.
+    pub fn find_best_prefix(
+        &self,
+        prefix: &[u8],
+        cwd: Option<&[u8]>,
+        prev_cmd: Option<&[u8]>,
+    ) -> Option<&[u8]> {
+        if prefix.is_empty() {
+            return None;
+        }
+        const MAX_SCAN: usize = 4_096;
+        let mut best: Option<(&[u8], i64)> = None;
+        let mut fallback: Option<&[u8]> = None;
+
+        for (age, entry) in self.entries.iter().rev().take(MAX_SCAN).enumerate() {
+            let cmd = entry.command.as_slice();
+            if cmd.len() <= prefix.len() || !cmd.starts_with(prefix) {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some(cmd);
+            }
+            // Skip known failed commands so typos aren't autosuggested.
+            if matches!(entry.exit_code, Some(code) if code != 0) {
+                continue;
+            }
+            // Recency score decays gently across the scanned window.
+            let mut score: i64 = (MAX_SCAN as i64).saturating_sub(age as i64);
+            if let (Some(want), Some(got)) = (cwd, entry.cwd.as_deref()) {
+                if !want.is_empty() && want == got {
+                    score += 2_000;
+                }
+            }
+            if let (Some(want), Some(got)) = (prev_cmd, entry.prev_cmd.as_deref()) {
+                if !want.is_empty() && want == got {
+                    score += 1_500;
+                }
+            }
+            if best.is_none_or(|(_, bscore)| score > bscore) {
+                best = Some((cmd, score));
+            }
+        }
+
+        best.map(|(cmd, _)| cmd).or(fallback)
+    }
+
     /// Find the most recent command that starts with `prefix`.
     ///
     /// Skips commands that are exactly equal to `prefix`.
@@ -328,6 +420,9 @@ fn clean_and_push_entry(entries: &mut Vec<HistoryEntry>, timestamp: Option<u64>,
         entries.push(HistoryEntry {
             timestamp,
             command: cmd,
+            cwd: None,
+            prev_cmd: None,
+            exit_code: None,
         });
     }
 }
@@ -398,5 +493,32 @@ mod tests {
         let matches = history.search_fuzzy(b"checkout", 2);
         assert!(!matches.is_empty());
         assert_eq!(matches[0], b"git checkout master");
+    }
+
+    #[test]
+    fn context_aware_suggestion_prefers_cwd_and_skips_failures() {
+        let mut history = HistoryIndex::new();
+        history.record(
+            b"cargo test --workspace".to_vec(),
+            Some(b"/proj-a".to_vec()),
+            Some(b"git pull".to_vec()),
+            Some(0),
+        );
+        history.record(
+            b"cargo test --bad-flag".to_vec(),
+            Some(b"/proj-a".to_vec()),
+            Some(b"git pull".to_vec()),
+            Some(101),
+        );
+        history.record(
+            b"cargo test --other".to_vec(),
+            Some(b"/proj-b".to_vec()),
+            None,
+            Some(0),
+        );
+        assert_eq!(
+            history.find_best_prefix(b"cargo t", Some(b"/proj-a"), Some(b"git pull")),
+            Some(&b"cargo test --workspace"[..])
+        );
     }
 }

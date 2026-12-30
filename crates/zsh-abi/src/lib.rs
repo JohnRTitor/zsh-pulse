@@ -36,7 +36,7 @@ pub mod probe;
 pub mod raw;
 
 pub use {
-    api::{Api, CappedRead, GetAparamFn},
+    api::{Api, CappedRead, GetAparamFn, NativeCmdKind},
     guard::{guard, is_degraded},
     probe::{Capabilities, REQUIRED_SYMBOLS},
     raw::{Builtin, CStr, HashNode, Module, Options},
