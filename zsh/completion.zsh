@@ -69,16 +69,92 @@ if (( has_autocomplete )); then
   zstyle ':completion:*:warnings' format '%F{red}No matches for: %d%f'
 
   # Typeahead list-choices configuration:
-  # Strictly prevent menu selection, text insertion, and warning banners during auto-listing.
+  # Strictly prevent menu selection, text insertion, warning banners, and
+  # outbound remote/SSH probing (e.g. `git clone git@github.com:...`, `scp`,
+  # `rsync`) during live previews. Tab uses its own context and is unaffected.
   zstyle ':completion:list-choices:*' menu no
   zstyle ':completion:list-choices:*' warnings format ''
   zstyle ':completion:list-choices:*' messages format ''
+  zstyle ':completion:list-choices:*' remote-access no
+  zstyle ':completion:list-choices:*:files' remote-access no
 fi
 
 if (( has_autocomplete )); then
   typeset -gi _ZSH_PULSE_MAX_LINES=16
   typeset -gi _ZSH_PULSE_PARTIAL_LIST=0
   typeset -gi _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
+
+  # -------------------------------------------------------------------------
+  # Asynchronous native-compsys preview (zpty + zle -F)
+  #
+  # The preview runs Zsh's native completion system (`_main_complete`) so
+  # candidates, tags, headings, and colors match Tab. Native completers are
+  # arbitrary shell code that may shell out to slow tools (e.g. `nix run .#`
+  # evaluating a whole flake, or `git clone git@github.com:...` invoking
+  # `ssh`). Running that synchronously on the ZLE thread freezes typing and
+  # ignores ^C.
+  #
+  # When `zsh/zpty` and `zsh/system` are available (and
+  # `ZSH_PULSE_TYPEAHEAD_ASYNC` is not 0), a single persistent worker is
+  # forked lazily on the first preview request:
+  #   - Zero startup cost and no fork per keystroke in steady state.
+  #   - Sliding debounce (default 50 ms) runs inside the worker via `read -t`.
+  #   - Watchdog timeout (default 3000 ms) kills runaway worker jobs.
+  #   - Pre-truncated `compadd` calls are serialized as NUL-delimited data
+  #     (never `eval`/`source`) and replayed in a fast `list-choices` widget,
+  #     preserving native colors, group headings, `(MORE)`, and Down-Arrow
+  #     menu selection.
+  #   - `ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS` defaults to empty so `nix` and
+  #     all other completers work out of the box.
+  #   - Tab completion is always untouched (synchronous, full uncapped list).
+  #
+  # When `zsh/zpty` or `zsh/system` is unavailable (or async is disabled),
+  # the widget falls back to the synchronous path with `remote-access no`,
+  # optional opt-in skip list, and wall-clock budget cooldown.
+  typeset -gi _ZSH_PULSE_TYPEAHEAD_ASYNC=${ZSH_PULSE_TYPEAHEAD_ASYNC:-1}
+  typeset -gi _ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS=${ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS:-50}
+  typeset -gi _ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS=${ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS:-3000}
+
+  if (( $+ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS )); then
+    typeset -ga _ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS=( ${(z)ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS} )
+  else
+    typeset -ga _ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS=()
+  fi
+  typeset -gi _ZSH_PULSE_TYPEAHEAD_BUDGET_MS=${ZSH_PULSE_TYPEAHEAD_BUDGET_MS:-250}
+  typeset -gi _ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN=${ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN:-30}
+  typeset -gA _ZSH_PULSE_TYPEAHEAD_SLOW=()
+
+  # Timing needs zsh/datetime (used by the synchronous fallback budget).
+  if zmodload zsh/datetime 2>/dev/null; then
+    typeset -gi _ZSH_PULSE_PREVIEW_TIMED=1
+  else
+    typeset -gi _ZSH_PULSE_PREVIEW_TIMED=0
+  fi
+
+  # Async capability check: requires both zsh/zpty and zsh/system.
+  typeset -gi _ZSH_PULSE_TA_HAS_ASYNC=0
+  if (( _ZSH_PULSE_TYPEAHEAD_ASYNC )); then
+    if zmodload zsh/zpty 2>/dev/null && zmodload zsh/system 2>/dev/null; then
+      _ZSH_PULSE_TA_HAS_ASYNC=1
+      zmodload zsh/zselect 2>/dev/null || true
+    fi
+  fi
+
+  # Async worker state.
+  typeset -g _ZSH_PULSE_TA_DIR=""
+  typeset -g _ZSH_PULSE_TA_PTY="zsh-pulse-ta-$$"
+  typeset -gi _ZSH_PULSE_TA_FD=-1
+  typeset -gi _ZSH_PULSE_TA_PID=0
+  typeset -g _ZSH_PULSE_TA_STATE="idle"   # idle | pending | running
+  typeset -gi _ZSH_PULSE_TA_GEN=0
+  typeset -g _ZSH_PULSE_TA_REQ_FILE=""
+  typeset -g _ZSH_PULSE_TA_REPLY_FILE=""
+  typeset -g _ZSH_PULSE_TA_REQ_BUFFER=""
+  typeset -g _ZSH_PULSE_TA_READ_BUF=""
+  typeset -gi _ZSH_PULSE_TA_CAPTURING=0
+  typeset -gi _ZSH_PULSE_TA_BASE_SUBSHELL=0
+  typeset -g _ZSH_PULSE_TA_OUT=""
+  typeset -gi _ZSH_PULSE_TA_APPLY_PARTIAL=0
 
   # How many lines the typeahead preview may occupy.
   #
@@ -131,6 +207,105 @@ if (( has_autocomplete )); then
     comptags() { false }
   }
 
+  # Record a single effective `compadd` call as a NUL-delimited data record
+  # inside the async worker. Probe calls (`-O`/`-D`/`-A`) and calls inside
+  # `$(...)` measurement subshells are skipped. Array-backed options (`-d`,
+  # `-ld`, `-a`, `-k`) are expanded inline so the parent replays pure data
+  # with zero `eval`/`source`.
+  _zsh_pulse_ta_record_compadd() {
+    (( _ZSH_PULSE_TA_CAPTURING && ZSH_SUBSHELL == _ZSH_PULSE_TA_BASE_SUBSHELL )) || return 0
+    [[ -n $_ZSH_PULSE_TA_OUT ]] || return 0
+
+    local -a rec_opts=() disp_vals=() match_vals=()
+    local disp_flag=""
+    local -i use_array=0 use_keys=0 is_probe=0 i=1 argc=$#
+    local arg next
+
+    while (( i <= argc )); do
+      arg=$argv[i]
+      if [[ $arg == "--" || $arg == "-" ]]; then
+        (( i++ ))
+        break
+      fi
+      if [[ $arg != -* || $arg == - ]]; then
+        break
+      fi
+      case $arg in
+        -a) use_array=1; (( i++ )); continue ;;
+        -k) use_keys=1; (( i++ )); continue ;;
+        -O|-D|-A) is_probe=1; break ;;
+        -O*|-D*|-A*) is_probe=1; break ;;
+        -d|-ld)
+          if (( i < argc )); then
+            next=$argv[i+1]
+            disp_flag=$arg
+            disp_vals=( "${(@PA)next}" )
+            (( i += 2 ))
+            continue
+          fi
+          ;;
+        -ld*)
+          next=${arg#-ld}
+          disp_flag="-ld"
+          disp_vals=( "${(@PA)next}" )
+          (( i++ ))
+          continue
+          ;;
+        -d*)
+          next=${arg#-d}
+          disp_flag="-d"
+          disp_vals=( "${(@PA)next}" )
+          (( i++ ))
+          continue
+          ;;
+        -[PSpsiIdJVXxrRWFME])
+          rec_opts+=( "$arg" )
+          if (( i < argc )); then
+            rec_opts+=( "$argv[i+1]" )
+            (( i += 2 ))
+          else
+            (( i++ ))
+          fi
+          continue
+          ;;
+        *)
+          rec_opts+=( "$arg" )
+          (( i++ ))
+          continue
+          ;;
+      esac
+      (( i++ ))
+    done
+
+    (( is_probe )) && return 0
+
+    if (( i <= argc )); then
+      if (( use_array )); then
+        local name
+        for name in "${argv[i,argc]}"; do
+          match_vals+=( "${(@PA)name}" )
+        done
+      elif (( use_keys )); then
+        local name
+        for name in "${argv[i,argc]}"; do
+          match_vals+=( "${(@PAk)name}" )
+        done
+      else
+        match_vals=( "${argv[i,argc]}" )
+      fi
+    fi
+
+    # Write: REC \0 n_opts \0 opts... \0 disp_flag \0 n_disp \0 disp... \0 n_matches \0 matches... \0
+    {
+      print -rn -- $'REC\0'"${#rec_opts}"$'\0'
+      (( ${#rec_opts} > 0 )) && printf '%s\0' "${rec_opts[@]}"
+      print -rn -- "${disp_flag}"$'\0'"${#disp_vals}"$'\0'
+      (( ${#disp_vals} > 0 )) && printf '%s\0' "${disp_vals[@]}"
+      print -rn -- "${#match_vals}"$'\0'
+      (( ${#match_vals} > 0 )) && printf '%s\0' "${match_vals[@]}"
+    } >> "$_ZSH_PULSE_TA_OUT"
+  }
+
   # `compadd` wrapper that keeps the preview within the line cap.
   #
   # Adapted from zsh-autocomplete's `.autocomplete:async:compadd`
@@ -155,7 +330,9 @@ if (( has_autocomplete )); then
       # completions, or the layout breaks.
       if [[ -z $_opts_[-D] ]]; then
         builtin compadd "$@"
-        return
+        local -i _ret_=$?
+        _zsh_pulse_ta_record_compadd "$@"
+        return _ret_
       fi
 
       _displ_name_=$_opts_[-D]
@@ -240,7 +417,9 @@ if (( has_autocomplete )); then
     # Everything fits.
     if (( _total_new_lines_ + $compstate[list_lines] <= _ZSH_PULSE_MAX_LINES )); then
       builtin compadd "$_xopts_[@]" "$@"
-      return
+      local -i _ret_=$?
+      _zsh_pulse_ta_record_compadd "$_xopts_[@]" "$@"
+      return _ret_
     fi
 
     local -i _new_completion_lines_="$(
@@ -304,41 +483,105 @@ if (( has_autocomplete )); then
     fi
 
     _zsh_pulse_compadd_opts_len "$@"
-    builtin compadd "$_xopts_[@]" "$_dopt_[@]" -a "$@[1,?]" _matches_
+    local -i _olen_=$?
+    builtin compadd "$_xopts_[@]" "$_dopt_[@]" -a "$@[1,_olen_]" _matches_
+    local -i _ret_=$?
+    _zsh_pulse_ta_record_compadd "$_xopts_[@]" "$_dopt_[@]" -a "$@[1,_olen_]" _matches_
+    return _ret_
   }
 
-  # Real-time type-ahead completion widget (lists choices below prompt without inserting).
-  #
-  # The candidate source is zsh's own completion system: `_main_complete`
-  # runs synchronously in the `list-choices` context. That is what makes
-  # `git`, `cargo`, flags, subcommands and their descriptions appear exactly
-  # as they do on Tab, instead of the Rust engine's path-only guesses.
-  _zsh_pulse_typeahead_widget() {
+  # Extract the active command word at the cursor for opt-in skip-list checks.
+  # Handles leading assignments (`FOO=bar cmd`), redirections, command
+  # separators (`&&`, `||`, `|`, `;`), common precommand wrappers (`sudo`,
+  # `env`, `command`, `builtin`, `noglob`, `exec`, `nice`, `time`), quoting,
+  # and absolute paths (`/path/to/cmd`).
+  _zsh_pulse_typeahead_command_word() {
+    setopt localoptions extendedglob noglob
+    local line=${1:-$LBUFFER}
+    local -a words=( ${(z)line} )
+    local assignment='[A-Za-z_][A-Za-z0-9_]#(+=|=)*'
+    local has_non_redirect='*[^0-9<>&]*'
+    local has_redirect='*[<>]*'
+    local has_non_op='*[^|;&()]*'
+    local -i i=1 n=${#words} want_cmd=1
+    local cmd="" w plain
+
+    while (( i <= n )); do
+      w=${words[i]}
+      if [[ -z $w ]]; then
+        (( i++ ))
+        continue
+      fi
+      if [[ $w != ${~has_non_redirect} && $w == ${~has_redirect} ]]; then
+        (( i += 2 ))
+        continue
+      fi
+      if [[ $w != ${~has_non_op} ]]; then
+        want_cmd=1
+        (( i++ ))
+        continue
+      fi
+      if (( want_cmd )); then
+        if [[ $w == ${~assignment} ]]; then
+          (( i++ ))
+          continue
+        fi
+        plain=${(Q)w}
+        plain=${plain:t}
+        case $plain in
+          sudo|env|command|builtin|noglob|exec|nice|time|nocorrect)
+            local wrapper=$plain
+            (( i++ ))
+            while (( i <= n )); do
+              w=${words[i]}
+              if [[ $w == ${~assignment} ]]; then
+                (( i++ ))
+                continue
+              fi
+              if [[ $wrapper == sudo && $w == -[ugCDRTUhprt] ]]; then
+                (( i += 2 ))
+                continue
+              fi
+              if [[ $wrapper == env && $w == -[uCS] ]]; then
+                (( i += 2 ))
+                continue
+              fi
+              if [[ $w == -* ]]; then
+                (( i++ ))
+                continue
+              fi
+              break
+            done
+            continue
+            ;;
+        esac
+        cmd=$plain
+        want_cmd=0
+      fi
+      (( i++ ))
+    done
+    REPLY=$cmd
+  }
+
+  # Core native-compsys execution helper shared by both the async worker and
+  # the synchronous fallback.
+  _zsh_pulse_typeahead_run_native() {
     emulate -L zsh
     setopt extendedglob noglob
     local curcontext="list-choices:::"
     local MENUSELECT MENUMODE
 
-    # Never run typeahead if menu selection is already active or in progress.
-    if [[ $KEYMAP == menuselect || $_ZSH_PULSE_MENU_ACTIVE == 1 ]] ||
-       { (( $+builtins[zsh-pulse-complete] )) && zsh-pulse-complete --is-menu-active 2>/dev/null; }; then
-      return 0
-    fi
-
     (( $+functions[_main_complete] )) || return 0
 
-    _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
     _ZSH_PULSE_PARTIAL_LIST=0
-    _zsh_pulse_typeahead_max_lines || return 0
+    _zsh_pulse_typeahead_max_lines "${1-}" "${2-}" || return 0
 
-    # Strictly prevent inserting text or modifying buffer during typeahead auto-listing.
     compstate[insert]=''
     compstate[old_list]=''
     compstate[pattern_insert]=''
     compstate[list]='list force packed'
     compstate[list_max]=0
 
-    # Force `_describe` to load so its body can be saved and shadowed.
     autoload -Uz +X _describe 2>/dev/null
 
     if (( $+functions[compadd] )); then
@@ -371,6 +614,59 @@ if (( has_autocomplete )); then
       _lastcomp[pattern_insert]=''
       compstate[list_max]=0
       MENUSCROLL=0
+    }
+  }
+
+  # Real-time type-ahead completion widget (synchronous fallback path).
+  _zsh_pulse_typeahead_widget() {
+    emulate -L zsh
+    setopt extendedglob noglob
+
+    _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
+
+    # Skip the preview for opted-out commands and for commands whose native
+    # completer proved too slow recently. Tab completion is unaffected.
+    local REPLY=""
+    _zsh_pulse_typeahead_command_word "$BUFFER"
+    local _zpl_cmd=$REPLY
+    if [[ -n $_zpl_cmd ]]; then
+      if (( ${_ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS[(Ie)$_zpl_cmd]} )); then
+        return 2
+      fi
+      if (( _ZSH_PULSE_PREVIEW_TIMED && _ZSH_PULSE_TYPEAHEAD_BUDGET_MS > 0 )) && (( $+EPOCHREALTIME )); then
+        local -i _zpl_now=${EPOCHSECONDS:-0}
+        local -i _zpl_slow_at=${_ZSH_PULSE_TYPEAHEAD_SLOW[$_zpl_cmd]:-0}
+        if (( _zpl_slow_at > 0 && _zpl_now - _zpl_slow_at < _ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN )); then
+          return 2
+        fi
+      fi
+    fi
+
+    # Never run typeahead if menu selection is already active or in progress.
+    if [[ $KEYMAP == menuselect || $_ZSH_PULSE_MENU_ACTIVE == 1 ]] ||
+       { (( $+builtins[zsh-pulse-complete] )) && zsh-pulse-complete --is-menu-active 2>/dev/null; }; then
+      return 0
+    fi
+
+    (( $+functions[_main_complete] )) || return 0
+
+    local -F _zpl_started=0
+    local -F _zpl_elapsed_ms=0
+    if (( _ZSH_PULSE_PREVIEW_TIMED && _ZSH_PULSE_TYPEAHEAD_BUDGET_MS > 0 )) && (( $+EPOCHREALTIME )); then
+      _zpl_started=$EPOCHREALTIME
+    fi
+
+    {
+      _zsh_pulse_typeahead_run_native
+    } always {
+      if (( _ZSH_PULSE_PREVIEW_TIMED && _ZSH_PULSE_TYPEAHEAD_BUDGET_MS > 0 )) && (( $+EPOCHREALTIME )) && (( _zpl_started > 0 )); then
+        _zpl_elapsed_ms=$(( (EPOCHREALTIME - _zpl_started) * 1000 ))
+        if (( _zpl_elapsed_ms > _ZSH_PULSE_TYPEAHEAD_BUDGET_MS )) && [[ -n $_zpl_cmd ]]; then
+          _ZSH_PULSE_TYPEAHEAD_SLOW[$_zpl_cmd]=$EPOCHSECONDS
+          [[ -n ${ZSH_PULSE_DEBUG-} ]] &&
+            print -u2 -- "zsh-pulse: preview for '$_zpl_cmd' took ${_zpl_elapsed_ms%.*}ms (budget ${_ZSH_PULSE_TYPEAHEAD_BUDGET_MS}ms); skipping it for ${_ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN}s"
+        fi
+      fi
 
       if (( _ZSH_PULSE_PARTIAL_LIST )); then
         builtin compadd -J -last- -x '%F{0}%K{12}(MORE)%f%k'
@@ -388,6 +684,489 @@ if (( has_autocomplete )); then
   }
 
   zle -C zsh-pulse-typeahead list-choices _zsh_pulse_typeahead_widget
+
+  # -------------------------------------------------------------------------
+  # Async zpty worker & NUL-delimited compadd replay
+  # -------------------------------------------------------------------------
+  _zsh_pulse_typeahead_ensure_dir() {
+    if [[ -z $_ZSH_PULSE_TA_DIR || ! -d $_ZSH_PULSE_TA_DIR ]]; then
+      _ZSH_PULSE_TA_DIR="${TMPDIR:-/tmp}/zsh-pulse-ta-$$"
+      command mkdir -m 0700 -p -- "$_ZSH_PULSE_TA_DIR" 2>/dev/null || return 1
+      _ZSH_PULSE_TA_REQ_FILE="$_ZSH_PULSE_TA_DIR/req"
+      _ZSH_PULSE_TA_REPLY_FILE="$_ZSH_PULSE_TA_DIR/reply"
+    fi
+    return 0
+  }
+
+  _zsh_pulse_ta_worker_widget() {
+    emulate -L zsh
+    setopt extendedglob noglob
+    compstate[vared]=''
+    compstate[context]='command'
+    _ZSH_PULSE_TA_CAPTURING=1
+    _ZSH_PULSE_TA_BASE_SUBSHELL=$ZSH_SUBSHELL
+    _ZSH_PULSE_TA_OUT=$_ZSH_PULSE_TA_REPLY_TMP
+    _zsh_pulse_typeahead_run_native "$_ZSH_PULSE_TA_W_LINES" "$_ZSH_PULSE_TA_W_BUFLINES"
+    _ZSH_PULSE_TA_CAPTURING=0
+    _ZSH_PULSE_TA_W_NMATCHES=${compstate[nmatches]:-0}
+    _ZSH_PULSE_TA_W_PARTIAL=${_ZSH_PULSE_PARTIAL_LIST:-0}
+    return 2
+  }
+  zle -C _zsh_pulse_ta_worker_w list-choices _zsh_pulse_ta_worker_widget
+
+  _zsh_pulse_ta_vared_init() {
+    BUFFER=$_ZSH_PULSE_TA_W_BUF
+    CURSOR=$_ZSH_PULSE_TA_W_CUR
+    zle _zsh_pulse_ta_worker_w
+    zle .accept-line
+  }
+  zle -N _zsh_pulse_ta_vared_init
+
+  _zsh_pulse_typeahead_worker_loop() {
+    setopt localoptions no_monitor no_notify extendedglob noglob
+    typeset -gi _ZSH_PULSE_TA_IS_WORKER=1
+    local req_file=$1 reply_file=$2 debounce_ms=$3 timeout_ms=$4
+    local reply_tmp="${reply_file}.tmp"
+    local worker_pid=$sysparams[pid]
+    local -F debounce_s=$(( debounce_ms / 1000.0 ))
+    local req newer last_pwd="" last_done_gen=""
+    local w_gen w_pwd w_lines w_buflines w_cols w_cur w_buf
+    local _ZSH_PULSE_TA_REPLY_TMP=$reply_tmp
+    local _ZSH_PULSE_TA_W_BUF="" _ZSH_PULSE_TA_W_LINES="" _ZSH_PULSE_TA_W_BUFLINES=""
+    local -i _ZSH_PULSE_TA_W_CUR=0 _ZSH_PULSE_TA_W_NMATCHES=0 _ZSH_PULSE_TA_W_PARTIAL=0
+
+    stty -echo -opost 2>/dev/null
+    TRAPINT() { return 1 }
+    print -r -- $'\n'"__ZPTA__:HELLO:${worker_pid}"
+
+    local -i _zpl_eof=0 _zpl_aborted=0 _zpl_have_pending=0
+    while (( ! _zpl_eof )); do
+      if (( _zpl_have_pending )); then
+        _zpl_have_pending=0
+      else
+        req=""
+        _zpl_aborted=0
+        {
+          IFS= read -r req || _zpl_eof=1
+        } always {
+          if (( TRY_BLOCK_INTERRUPT )); then
+            _zpl_eof=0
+            _zpl_aborted=1
+            TRY_BLOCK_INTERRUPT=0
+            TRY_BLOCK_ERROR=0
+          fi
+        }
+        (( _zpl_aborted )) && continue
+        (( _zpl_eof )) && break
+        req=${req%$'\r'}
+        [[ $req == QUIT ]] && break
+        [[ $req == <-> ]] || continue
+      fi
+
+      # Sliding debounce inside the worker: zero extra timer processes/FDs.
+      if (( debounce_ms > 0 )); then
+        {
+          while IFS= read -r -t $debounce_s newer; do
+            newer=${newer%$'\r'}
+            [[ $newer == QUIT ]] && return 0
+            [[ $newer == <-> ]] && req=$newer
+          done
+        } always {
+          if (( TRY_BLOCK_INTERRUPT )); then
+            TRY_BLOCK_INTERRUPT=0
+            TRY_BLOCK_ERROR=0
+          fi
+        }
+      fi
+
+      [[ -r $req_file ]] || continue
+      {
+        IFS= read -r -d '' w_gen
+        IFS= read -r -d '' w_pwd
+        IFS= read -r -d '' w_lines
+        IFS= read -r -d '' w_buflines
+        IFS= read -r -d '' w_cols
+        IFS= read -r -d '' w_cur
+        IFS= read -r -d '' w_buf
+      } < "$req_file" || continue
+
+      [[ $w_gen == <-> && $w_gen != $last_done_gen ]] || continue
+      last_done_gen=$w_gen
+
+      print -r -- $'\n'"__ZPTA__:RUN:${w_gen}"
+
+      if [[ -n $w_pwd && $w_pwd != $last_pwd ]]; then
+        builtin cd -q -- "$w_pwd" 2>/dev/null && last_pwd=$w_pwd
+      fi
+
+      LINES=${w_lines:-24}
+      COLUMNS=${w_cols:-80}
+      _ZSH_PULSE_TA_W_BUF=$w_buf
+      _ZSH_PULSE_TA_W_CUR=${w_cur:-${#w_buf}}
+      _ZSH_PULSE_TA_W_LINES=${w_lines:-24}
+      _ZSH_PULSE_TA_W_BUFLINES=${w_buflines:-1}
+      _ZSH_PULSE_TA_W_NMATCHES=0
+      _ZSH_PULSE_TA_W_PARTIAL=0
+      : > "$reply_tmp"
+
+      local -i wd_pid=0
+      _zpl_aborted=0
+      {
+        if (( timeout_ms > 0 )); then
+          local -i to_cs=$(( timeout_ms / 10 ))
+          local -F to_s=$(( timeout_ms / 1000.0 ))
+          # Inherit SIG_IGN atomically across fork so SIGINT cancellation can
+          # never race with the watchdog entering its timeout wait.
+          TRAPINT() { return 0 }
+          (
+            setopt localoptions no_monitor no_notify
+            trap '' INT
+            exec </dev/null >/dev/null 2>&1
+            if (( $+builtins[zselect] )); then
+              # zselect returns 1 when the timeout expires normally (no FDs).
+              zselect -t $to_cs
+            else
+              sleep $to_s || exit 0
+            fi
+            kill -TERM -- -$worker_pid 2>/dev/null
+          ) &
+          wd_pid=$!
+          TRAPINT() { return 1 }
+        fi
+
+        local _dummy_buf=""
+        vared -p "" -i _zsh_pulse_ta_vared_init _dummy_buf >/dev/null 2>&1 || true
+      } always {
+        TRAPINT() { return 1 }
+        if (( TRY_BLOCK_INTERRUPT )); then
+          _zpl_aborted=1
+          TRY_BLOCK_INTERRUPT=0
+          TRY_BLOCK_ERROR=0
+        fi
+        if (( wd_pid > 0 )); then
+          kill -TERM $wd_pid 2>/dev/null
+          wait $wd_pid 2>/dev/null
+        fi
+      }
+
+      stty -echo -opost 2>/dev/null
+      if (( _zpl_aborted )); then
+        command rm -f -- "$reply_tmp" 2>/dev/null
+        print -r -- $'\n'"__ZPTA__:ABORT:${w_gen}"
+      else
+        command mv -f -- "$reply_tmp" "$reply_file" 2>/dev/null
+        print -r -- $'\n'"__ZPTA__:OK:${w_gen}:${_ZSH_PULSE_TA_W_PARTIAL}:${_ZSH_PULSE_TA_W_NMATCHES}"
+      fi
+
+      # Re-check req_file immediately: any wakeup line sent while `vared` was
+      # running may have been consumed by `vared` from the slave PTY.
+      if [[ -r $req_file ]]; then
+        local next_gen=""
+        IFS= read -r -d '' next_gen < "$req_file" 2>/dev/null || true
+        if [[ $next_gen == <-> && $next_gen != $last_done_gen ]]; then
+          _zpl_have_pending=1
+        fi
+      fi
+    done
+  }
+
+  _zsh_pulse_typeahead_stop() {
+    local remove_dir=${1:-0}
+    # Always unregister zle -F BEFORE zpty -d closes the master FD.
+    if (( _ZSH_PULSE_TA_FD >= 0 )); then
+      zle -F $_ZSH_PULSE_TA_FD 2>/dev/null
+      _ZSH_PULSE_TA_FD=-1
+    fi
+    if (( _ZSH_PULSE_TA_PID > 0 )); then
+      kill -TERM -- -$_ZSH_PULSE_TA_PID 2>/dev/null
+      _ZSH_PULSE_TA_PID=0
+    fi
+    zpty -d "$_ZSH_PULSE_TA_PTY" 2>/dev/null
+    _ZSH_PULSE_TA_STATE="idle"
+    _ZSH_PULSE_TA_READ_BUF=""
+    if (( remove_dir )) && [[ -n $_ZSH_PULSE_TA_DIR && -d $_ZSH_PULSE_TA_DIR ]]; then
+      command rm -rf -- "$_ZSH_PULSE_TA_DIR" 2>/dev/null
+      _ZSH_PULSE_TA_DIR=""
+    fi
+  }
+
+  _zsh_pulse_typeahead_exit() {
+    _zsh_pulse_typeahead_stop 1
+  }
+
+  _zsh_pulse_typeahead_start() {
+    (( _ZSH_PULSE_TA_HAS_ASYNC )) || return 1
+    _zsh_pulse_typeahead_ensure_dir || return 1
+    _zsh_pulse_typeahead_stop 0
+
+    local REPLY=""
+    zpty -b "$_ZSH_PULSE_TA_PTY" _zsh_pulse_typeahead_worker_loop \
+      "$_ZSH_PULSE_TA_REQ_FILE" "$_ZSH_PULSE_TA_REPLY_FILE" \
+      "$_ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS" "$_ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS" 2>/dev/null || return 1
+
+    if [[ -z $REPLY || $REPLY != <-> ]]; then
+      zpty -d "$_ZSH_PULSE_TA_PTY" 2>/dev/null
+      return 1
+    fi
+
+    _ZSH_PULSE_TA_FD=$REPLY
+    _ZSH_PULSE_TA_STATE="idle"
+    _ZSH_PULSE_TA_READ_BUF=""
+    zle -F -w "$_ZSH_PULSE_TA_FD" _zsh_pulse_typeahead_on_ready
+
+    if (( $+functions[add-zsh-hook] )); then
+      add-zsh-hook zshexit _zsh_pulse_typeahead_exit 2>/dev/null
+    fi
+    return 0
+  }
+
+  # Always start/respawn the zpty worker from `precmd` (outside ZLE), because
+  # Zsh inherits `zleactive=1` when forking inside a ZLE hook, which makes
+  # `vared` fail with "ZLE cannot be used recursively (yet)".
+  _zsh_pulse_typeahead_precmd() {
+    (( _ZSH_PULSE_TA_HAS_ASYNC )) || return 0
+    if (( _ZSH_PULSE_TA_FD < 0 )); then
+      _zsh_pulse_typeahead_start 2>/dev/null || true
+    fi
+  }
+  if (( $+functions[add-zsh-hook] )); then
+    add-zsh-hook precmd _zsh_pulse_typeahead_precmd 2>/dev/null
+  elif autoload -Uz add-zsh-hook 2>/dev/null; then
+    add-zsh-hook precmd _zsh_pulse_typeahead_precmd 2>/dev/null
+  fi
+
+  _zsh_pulse_typeahead_apply_widget() {
+    emulate -L zsh
+    setopt extendedglob noglob
+
+    _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
+    [[ -r $_ZSH_PULSE_TA_REPLY_FILE ]] || return 2
+
+    compstate[insert]=''
+    compstate[old_list]=''
+    compstate[pattern_insert]=''
+    compstate[list]='list force packed'
+    compstate[list_max]=0
+
+    local tag n_opts disp_flag n_disp n_matches tok
+    local -a rec_opts=() _zpl_disp=() _zpl_matches=()
+    local -i k
+
+    {
+      while IFS= read -r -d '' tag; do
+        [[ $tag == REC ]] || break
+        rec_opts=()
+        _zpl_disp=()
+        _zpl_matches=()
+
+        IFS= read -r -d '' n_opts || break
+        for (( k=1; k<=n_opts; k++ )); do
+          IFS= read -r -d '' tok || break 2
+          rec_opts+=( "$tok" )
+        done
+
+        IFS= read -r -d '' disp_flag || break
+        IFS= read -r -d '' n_disp || break
+        for (( k=1; k<=n_disp; k++ )); do
+          IFS= read -r -d '' tok || break 2
+          _zpl_disp+=( "$tok" )
+        done
+
+        IFS= read -r -d '' n_matches || break
+        for (( k=1; k<=n_matches; k++ )); do
+          IFS= read -r -d '' tok || break 2
+          _zpl_matches+=( "$tok" )
+        done
+
+        if [[ -n $disp_flag ]]; then
+          if (( n_matches > 0 )); then
+            builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp -- "${_zpl_matches[@]}"
+          else
+            builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp
+          fi
+        else
+          if (( n_matches > 0 )); then
+            builtin compadd "${rec_opts[@]}" -- "${_zpl_matches[@]}"
+          else
+            builtin compadd "${rec_opts[@]}"
+          fi
+        fi
+      done
+    } < "$_ZSH_PULSE_TA_REPLY_FILE"
+
+    if (( _ZSH_PULSE_TA_APPLY_PARTIAL )); then
+      builtin compadd -J -last- -x '%F{0}%K{12}(MORE)%f%k'
+      _lastcomp[list_lines]=$compstate[list_lines]
+    fi
+
+    compstate[insert]=''
+    _lastcomp[insert]=''
+    compstate[pattern_insert]=''
+    _lastcomp[pattern_insert]=''
+    compstate[list_max]=0
+    MENUSCROLL=0
+
+    if (( compstate[nmatches] > 0 && compstate[list_lines] > 0 )); then
+      _ZSH_PULSE_TYPEAHEAD_VISIBLE=1
+    else
+      compstate[list]=''
+    fi
+    return 2
+  }
+  zle -C zsh-pulse-typeahead-apply list-choices _zsh_pulse_typeahead_apply_widget
+
+  _zsh_pulse_typeahead_on_ready() {
+    local fd=$1 err=$2
+    if [[ -n $err ]]; then
+      _zsh_pulse_typeahead_stop 0
+      return 0
+    fi
+    if (( _ZSH_PULSE_TA_FD < 0 )) || [[ $fd != "$_ZSH_PULSE_TA_FD" ]]; then
+      zle -F "$fd" 2>/dev/null
+      return 0
+    fi
+
+    local chunk=""
+    local -i got_any=0
+    while zpty -rt "$_ZSH_PULSE_TA_PTY" chunk 2>/dev/null; do
+      got_any=1
+      _ZSH_PULSE_TA_READ_BUF+=$chunk
+    done
+
+    # On Linux PTYs, slave exit can wake zle -F with empty $2 and zero bytes
+    # from zpty -rt. Check liveness immediately so zle -F can never spin.
+    if (( ! got_any )); then
+      if ! zpty -t "$_ZSH_PULSE_TA_PTY" 2>/dev/null; then
+        _zsh_pulse_typeahead_stop 0
+      fi
+      return 0
+    fi
+
+    local line rest
+    while [[ $_ZSH_PULSE_TA_READ_BUF == *$'\n'* ]]; do
+      line=${_ZSH_PULSE_TA_READ_BUF%%$'\n'*}
+      _ZSH_PULSE_TA_READ_BUF=${_ZSH_PULSE_TA_READ_BUF#*$'\n'}
+      # vared may leave CR/terminal bytes around protocol lines; extract from
+      # the sentinel token and strip all carriage returns.
+      line=${line//$'\r'/}
+      [[ $line == *__ZPTA__:* ]] || continue
+      line="__ZPTA__:${line#*__ZPTA__:}"
+
+      if [[ $line == __ZPTA__:HELLO:* ]]; then
+        local pid=${line#__ZPTA__:HELLO:}
+        [[ $pid == <-> ]] && _ZSH_PULSE_TA_PID=$pid
+      elif [[ $line == __ZPTA__:RUN:* ]]; then
+        local rgen=${line#__ZPTA__:RUN:}
+        [[ $rgen == <-> ]] && _ZSH_PULSE_TA_STATE="running"
+      elif [[ $line == __ZPTA__:ABORT:* ]]; then
+        _ZSH_PULSE_TA_STATE="idle"
+      elif [[ $line == __ZPTA__:OK:* ]]; then
+        rest=${line#__ZPTA__:OK:}
+        local r_gen=${rest%%:*}
+        rest=${rest#*:}
+        local r_partial=${rest%%:*}
+        local r_nmatches=${rest#*:}
+        _ZSH_PULSE_TA_STATE="idle"
+
+        # Drop stale or unsafe replies.
+        if [[ $r_gen != "$_ZSH_PULSE_TA_GEN" ]]; then
+          continue
+        fi
+        if [[ "$BUFFER" != "$_ZSH_PULSE_TA_REQ_BUFFER" ]]; then
+          continue
+        fi
+        if (( PENDING || KEYS_QUEUED_COUNT )); then
+          continue
+        fi
+        if [[ $KEYMAP == menuselect || $_ZSH_PULSE_MENU_ACTIVE == 1 ]] ||
+           { (( $+builtins[zsh-pulse-complete] )) && zsh-pulse-complete --is-menu-active 2>/dev/null; }; then
+          continue
+        fi
+
+        _ZSH_PULSE_TA_APPLY_PARTIAL=${r_partial:-0}
+        local -a _saved_rh=( "${region_highlight[@]}" )
+        _ZSH_PULSE_IN_TYPEAHEAD=1
+        zle zsh-pulse-typeahead-apply 2>/dev/null
+        _ZSH_PULSE_IN_TYPEAHEAD=0
+        region_highlight=( "${_saved_rh[@]}" )
+        zle -R 2>/dev/null
+      fi
+    done
+  }
+  zle -N _zsh_pulse_typeahead_on_ready
+
+  _zsh_pulse_typeahead_cancel() {
+    (( _ZSH_PULSE_TA_GEN++ ))
+    _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
+    if [[ $_ZSH_PULSE_TA_STATE == running && _ZSH_PULSE_TA_PID -gt 0 ]]; then
+      kill -INT -- -$_ZSH_PULSE_TA_PID 2>/dev/null || true
+    fi
+  }
+
+  _zsh_pulse_typeahead_request() {
+    emulate -L zsh
+    setopt extendedglob noglob
+
+    # If async is unavailable or disabled, run synchronous fallback.
+    if (( ! _ZSH_PULSE_TA_HAS_ASYNC )); then
+      local -a _saved_rh=( "${region_highlight[@]}" )
+      _ZSH_PULSE_IN_TYPEAHEAD=1
+      zle zsh-pulse-typeahead 2>/dev/null
+      _ZSH_PULSE_IN_TYPEAHEAD=0
+      region_highlight=( "${_saved_rh[@]}" )
+      return 0
+    fi
+
+    # Opt-in skip list check (empty by default).
+    if (( ${#_ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS} > 0 )); then
+      local REPLY=""
+      _zsh_pulse_typeahead_command_word "$BUFFER"
+      if [[ -n $REPLY ]] && (( ${_ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS[(Ie)$REPLY]} )); then
+        _zsh_pulse_typeahead_cancel
+        return 0
+      fi
+    fi
+
+    (( _ZSH_PULSE_TA_GEN++ ))
+    _ZSH_PULSE_TA_REQ_BUFFER="$BUFFER"
+    _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
+
+    # If a previous completion is actively running (not just debouncing),
+    # interrupt it after writing the new req_file so the worker immediately
+    # picks up the latest generation without waiting for slow completers.
+    local _zpl_was_running=0
+    [[ $_ZSH_PULSE_TA_STATE == running ]] && _zpl_was_running=1
+
+    if (( _ZSH_PULSE_TA_FD < 0 )); then
+      # Only spawn inline when outside ZLE (e.g. non-interactive tests).
+      # Inside ZLE, forking inherits `zleactive=1` which breaks `vared`;
+      # `precmd` spawns/respawns the worker safely before the next prompt.
+      if [[ -n ${WIDGET-} ]]; then
+        return 0
+      fi
+      if ! _zsh_pulse_typeahead_start; then
+        local -a _saved_rh=( "${region_highlight[@]}" )
+        _ZSH_PULSE_IN_TYPEAHEAD=1
+        zle zsh-pulse-typeahead 2>/dev/null
+        _ZSH_PULSE_IN_TYPEAHEAD=0
+        region_highlight=( "${_saved_rh[@]}" )
+        return 0
+      fi
+    fi
+
+    local req_tmp="${_ZSH_PULSE_TA_REQ_FILE}.tmp"
+    printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' \
+      "$_ZSH_PULSE_TA_GEN" "$PWD" "${LINES:-24}" "${BUFFERLINES:-1}" \
+      "${COLUMNS:-80}" "${CURSOR:-0}" "$BUFFER" > "$req_tmp" 2>/dev/null || return 0
+    command mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+
+    if (( _zpl_was_running && _ZSH_PULSE_TA_PID > 0 )); then
+      kill -INT -- -$_ZSH_PULSE_TA_PID 2>/dev/null || true
+    else
+      _ZSH_PULSE_TA_STATE="pending"
+      zpty -w "$_ZSH_PULSE_TA_PTY" "$_ZSH_PULSE_TA_GEN" 2>/dev/null || _zsh_pulse_typeahead_stop 0
+    fi
+  }
 fi
 
 # -----------------------------------------------------------------------------
@@ -590,6 +1369,7 @@ if (( has_autocomplete )); then
   # spend a keystroke hiding the preview first.
   _zsh_pulse_tab() {
     _ZSH_PULSE_LAST_TYPEAHEAD=""
+    (( $+functions[_zsh_pulse_typeahead_cancel] )) && _zsh_pulse_typeahead_cancel
     _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
     # The typeahead widget leaves `_lastcomp` populated. Without clearing
     # it, `expand-or-complete` treats the preview as the current list and

@@ -406,6 +406,9 @@ zsh-pulse-highlight-known() {
 typeset -g _ZSH_PULSE_IN_TYPEAHEAD=0
 
 zsh-pulse-highlight-redraw() {
+  # Never run redraw/typeahead hooks inside the forked zpty completion worker.
+  (( ${_ZSH_PULSE_TA_IS_WORKER:-0} )) && return 0
+
   # Self-heal menu active state if complist has exited or aborted
   if [[ $KEYMAP != menuselect ]]; then
     if (( ! $+builtins[zsh-pulse-complete] )) || ! zsh-pulse-complete --is-menu-active 2>/dev/null; then
@@ -444,7 +447,9 @@ zsh-pulse-highlight-redraw() {
         if [[ ${LASTWIDGET##.} != (menu-select|*menu*|*complete*|zsh-pulse-tab|zsh-pulse-history-search|*select*|*search*) ]]; then
           if [[ -n $BUFFER && "$BUFFER" != "$_ZSH_PULSE_LAST_TYPEAHEAD" ]]; then
             _ZSH_PULSE_LAST_TYPEAHEAD="$BUFFER"
-            if [[ -n $widgets[zsh-pulse-typeahead] ]]; then
+            if (( $+functions[_zsh_pulse_typeahead_request] )); then
+              _zsh_pulse_typeahead_request
+            elif [[ -n $widgets[zsh-pulse-typeahead] ]]; then
               local -a _saved_rh=( "${region_highlight[@]}" )
               _ZSH_PULSE_IN_TYPEAHEAD=1
               zle zsh-pulse-typeahead 2>/dev/null
@@ -453,6 +458,7 @@ zsh-pulse-highlight-redraw() {
             fi
           elif [[ -z $BUFFER && -n $_ZSH_PULSE_LAST_TYPEAHEAD ]]; then
             _ZSH_PULSE_LAST_TYPEAHEAD=""
+            (( $+functions[_zsh_pulse_typeahead_cancel] )) && _zsh_pulse_typeahead_cancel
             zle -Rc 2>/dev/null
           fi
         fi
@@ -496,7 +502,9 @@ zsh-pulse-highlight-redraw() {
 
 # The end-of-line hook: cleanly tear down typeahead state when command is submitted.
 zsh-pulse-highlight-line-finish() {
+  (( ${_ZSH_PULSE_TA_IS_WORKER:-0} )) && return 0
   _ZSH_PULSE_LAST_TYPEAHEAD=""
+  (( $+functions[_zsh_pulse_typeahead_cancel] )) && _zsh_pulse_typeahead_cancel
   _ZSH_PULSE_IN_TYPEAHEAD=0
   _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
   _ZSH_PULSE_MENU_ACTIVE=0
@@ -508,10 +516,12 @@ zsh-pulse-highlight-line-finish() {
 
 # The start-of-line hook.
 zsh-pulse-highlight-line-init() {
+  (( ${_ZSH_PULSE_TA_IS_WORKER:-0} )) && return 0
   if [[ -n $_ZSH_PULSE_LAST_TYPEAHEAD ]]; then
     _ZSH_PULSE_LAST_TYPEAHEAD=""
     zle -Rc 2>/dev/null
   fi
+  (( $+functions[_zsh_pulse_typeahead_cancel] )) && _zsh_pulse_typeahead_cancel
   _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
   _ZSH_PULSE_IN_TYPEAHEAD=0
   _ZSH_PULSE_MENU_ACTIVE=0

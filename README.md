@@ -139,6 +139,12 @@ export ZSH_PULSE_USE_FZF=1
 | `ZSH_PULSE_COMMAND_CACHE_TTL` | `2` | Cache TTL in seconds for shell command lookups (aliases, functions, builtins). |
 | `ZSH_PULSE_COMMAND_CACHE_MAX` | `256` | Maximum entries retained in the command validation cache. |
 | `ZSH_PULSE_TYPEAHEAD_LINES` | `16` | Maximum rendered lines in the typeahead preview. The effective cap is `min(value, LINES - BUFFERLINES - 1)`; headings and `(MORE)` count toward it. |
+| `ZSH_PULSE_TYPEAHEAD_ASYNC` | `1` | Runs the native-compsys typeahead preview asynchronously in a lazy persistent `zpty` worker with `zle -F` and NUL-delimited `compadd` replay. Set to `0` to force the synchronous fallback. |
+| `ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS` | `50` | Sliding debounce window inside the async worker before running `_main_complete` (zero extra timer processes). |
+| `ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS` | `3000` | Watchdog timeout for a single async preview run; kills runaway worker jobs so they cannot spin indefinitely. |
+| `ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS` | *(empty)* | Optional space-separated commands excluded from the live preview (opt-in; `nix` is enabled by default now that previews are async). Their Tab completion is untouched. |
+| `ZSH_PULSE_TYPEAHEAD_BUDGET_MS` | `250` | Sync-fallback wall-clock budget for one preview. A command whose sync preview exceeds it is skipped for `ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN` seconds. Set to `0` to disable timing. |
+| `ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN` | `30` | Seconds a command stays excluded from sync-fallback previews after a slow run. |
 | `ZSH_PULSE_MAX_SUBSTITUTION_DEPTH`| `4` | Maximum recursion depth for nested command substitutions `$(...)`. |
 | `ZSH_PULSE_MAX_LINE` | `4096` | Byte length ceiling; lines beyond this bypass highlighting to prevent editor lag. |
 

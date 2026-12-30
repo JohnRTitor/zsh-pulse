@@ -107,7 +107,8 @@ Observed characteristics:
 - Complex/tag-heavy contexts can be much slower than simple path contexts.
 - A `compadd`/`_describe` truncation wrapper (adapted from zsh-autocomplete) caps rendered lines to `min(ZSH_PULSE_TYPEAHEAD_LINES, LINES - BUFFERLINES - 1)` and adds `(MORE)`, but it still executes completion logic and uses command substitution in places.
 - Native completion functions may fork; zero-fork claims are scoped to Rust paths only.
-- Previews are skipped while `PENDING`/`KEYS_QUEUED_COUNT` is non-zero or menu selection is active to avoid queuing synchronous work behind rapid input. Set `ZSH_PULSE_COMPLETION=0` to disable the preview.
+- Previews are skipped while `PENDING`/`KEYS_QUEUED_COUNT` is non-zero or menu selection is active to avoid queuing synchronous work behind rapid input.
+- A native completer can block the ZLE thread for seconds (nix's `_nix` evaluates the whole flake for `nix run .#`). Such commands are excluded from the preview via `ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS` (`nix` by default), and any preview exceeding `ZSH_PULSE_TYPEAHEAD_BUDGET_MS` excludes its command for `ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN` seconds. Tab completion is unaffected. Set `ZSH_PULSE_COMPLETION=0` to disable the preview entirely.
 
 ---
 

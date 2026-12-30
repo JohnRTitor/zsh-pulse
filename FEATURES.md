@@ -239,6 +239,22 @@ export ZSH_PULSE_COMPLETION=1     # 1/0, true/false, on/off
 # Maximum rendered lines in the typeahead preview (default: 16)
 export ZSH_PULSE_TYPEAHEAD_LINES=16
 
+# Asynchronous native-compsys preview (zpty + zle -F).
+# Runs native completion off the ZLE thread so slow completers (like
+# `nix run .#`) never freeze typing or block ^C. Remote/SSH probing is
+# disabled in the preview context (`remote-access no`) so commands like
+# `git clone git@github.com:...` never stall. Tab completion is untouched.
+export ZSH_PULSE_TYPEAHEAD_ASYNC=1
+export ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS=50
+export ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS=3000
+
+# Optional opt-in skip list (empty by default).
+export ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS=""
+# Sync fallback budget/cooldown (used only when zsh/zpty is unavailable
+# or ZSH_PULSE_TYPEAHEAD_ASYNC=0). Set budget to 0 to disable timing.
+export ZSH_PULSE_TYPEAHEAD_BUDGET_MS=250
+export ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN=30
+
 # History Prefix & Menu Search
 export ZSH_PULSE_HISTORY=1        # 1/0, true/false, on/off
 

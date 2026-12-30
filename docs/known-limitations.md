@@ -46,11 +46,12 @@ Syntax-highlighting parity with zsh-patina defaults remains incremental (no them
 - `ZSH_PULSE_MAX_LINE` (4 KiB): Input buffers exceeding 4,096 bytes are bypassed prior to word splitting.
 - `MAX_ANSWER_BYTES` (4 KiB): Command resolution argument strings exceeding 4 KiB are truncated to protect scratch buffer reuse.
 
-### 1.7 Native Compsys Typeahead Runs Synchronously
-- **Behavior**: The typeahead preview runs Zsh's native completion system (`_main_complete` in a `list-choices` context) synchronously on the ZLE thread so the preview matches Tab exactly.
-- **Cost**: Latency is determined by the active completion functions and tags, not by the Rust engine. Simple contexts may complete in milliseconds, while complex or tag-heavy completions can take much longer; the line-cap/truncation wrapper reduces rendered output but still executes completion logic and uses command substitution in places.
-- **Forks**: Native completion functions may fork/subshell; zero-fork guarantees apply only to the Rust highlighting, autosuggest, and history paths.
-- **Suppression**: To avoid queuing work behind rapid input, the preview is skipped while `PENDING` or `KEYS_QUEUED_COUNT` is non-zero and while menu selection/typeahead re-entrancy guards are active. Disable with `ZSH_PULSE_COMPLETION=0` if a specific completion context is too expensive interactively.
+### 1.7 Native Compsys Typeahead Uses an Async Worker (with Sync Fallback)
+- **Behavior**: The typeahead preview runs Zsh's native completion system (`_main_complete` in a `list-choices` context) asynchronously in a single lazily-forked `zpty` worker, notifying the parent via `zle -F` and replaying NUL-delimited `compadd` records so colors, headings, `(MORE)`, and Down-Arrow menu selection match Tab without blocking the ZLE thread.
+- **Network Safety**: `zstyle ':completion:list-choices:*' remote-access no` disables outbound SSH/network probing (e.g. `git clone git@github.com:...`, `scp`, `rsync`) during live previews. Tab completion retains full `remote-access`.
+- **Cost & Forks**: Steady-state keystrokes dispatch over the persistent PTY with no fork per keystroke; native completion functions running inside the worker may still fork/subshell, so zero-fork guarantees apply strictly to the Rust highlighting, autosuggest, and history paths.
+- **Cancellation & Watchdog**: A 50 ms sliding debounce (`ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS`) avoids running completion on intermediate keystrokes. Superseding keystrokes cancel stale/in-flight jobs, and a watchdog (`ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS`, default 3000 ms) kills runaway workers. `ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS` defaults to empty so `nix` and other completers work out of the box.
+- **Sync Fallback**: When `zsh/zpty` or `zsh/system` is unavailable (or `ZSH_PULSE_TYPEAHEAD_ASYNC=0`), previews fall back to the synchronous path guarded by `remote-access no`, opt-in `ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS`, and `ZSH_PULSE_TYPEAHEAD_BUDGET_MS` cooldown (`0` disables timing). Tab completion is never suppressed.
 
 ---
 
@@ -97,7 +98,7 @@ The following features were evaluated during design and are explicitly **out of 
 | Keystroke cost scales with line length | Performance | Low at typical command lengths | Sub-linear scanning; 0.5 µs at 1,389 bytes |
 | PTY harness resolution limited by IPC | Testing | Medium | Validated with direct microsecond benchmarks |
 | Third-party highlight coexistence on bailout/unpublishable paths | Correctness | Low | Own regions tagged `memo=zsh-pulse`; clear/merge paths preserve foreign entries where readable/publishable and invalidate stale owned state for recovery |
-| Native compsys typeahead is synchronous | Completion / Performance | Context-dependent (ms to slow on heavy completers) | Capped rendered lines, queued-key/menu suppression, `ZSH_PULSE_COMPLETION=0` toggle |
+| Native compsys typeahead may spawn a worker | Completion / Performance | Low (1 lazy `zpty` worker; ~11 µs steady-state IPC) | Persistent worker with 50 ms debounce, 3000 ms watchdog, `remote-access no`, stale-reply cancellation, and sync fallback (`ZSH_PULSE_TYPEAHEAD_ASYNC=0`) |
 | Bounded filesystem traversal (1,024 items) | Completion | Intended Design | Eliminates multi-second freezes on `/nix/store` |
 | Hard-coded syntax color defaults | Configuration | Medium | Standard ANSI colors chosen for universal contrast |
 | Zsh-specific loadable module ABI | Portability | Intended Design | Focuses entirely on first-class Zsh performance |

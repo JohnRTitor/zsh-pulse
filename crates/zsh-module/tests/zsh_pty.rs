@@ -2144,6 +2144,218 @@ fn down_arrow_enters_menu_selection_from_the_preview() {
 }
 
 #[test]
+#[cfg(feature = "autocomplete")]
+fn async_slow_completer_does_not_block_typing() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let rc = r#"
+_sp_slow() {
+  sleep 2
+  local -a vals=(SLOWCAND01 SLOWCAND02)
+  _describe 'slow' vals
+}
+sp-slow() { print -r -- "RAN_SLOW=$*" }
+compdef _sp_slow sp-slow
+"#;
+
+    let started = Instant::now();
+    let capture = match capture_full(
+        &Scenario {
+            typed: "sp-slow \necho FAST_OK\n".to_string(),
+            wait_for: b"FAST_OK\r\n",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_async_nonblocking",
+        b"",
+        "",
+        rc,
+        None,
+    ) {
+        Ok(capture) => capture,
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+    };
+    let elapsed = started.elapsed();
+
+    assert!(
+        capture.contains(b"RAN_SLOW="),
+        "slow command should have executed immediately.\n{}",
+        capture.dump()
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected async preview not to block typing (elapsed: {elapsed:?})"
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn async_stale_result_is_discarded() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let rc = r#"
+_sp_stale() {
+  sleep 1.2
+  local -a vals=(STALE_LEAK_XYZ)
+  _describe 'stale' vals
+}
+sp-stale() { : }
+compdef _sp_stale sp-stale
+"#;
+
+    let mut keys: Vec<&[u8]> = b"sp-stale ".iter().map(std::slice::from_ref).collect();
+    keys.push(b"\n");
+    keys.extend(b"echo AFTER_OK".iter().map(std::slice::from_ref));
+    keys.push(b"\n");
+
+    let capture = match capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"AFTER_OK\r\n",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_async_stale_discard",
+        &keys,
+        rc,
+    ) {
+        Ok(capture) => capture,
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+    };
+
+    assert!(
+        !capture.contains(b"STALE_LEAK_XYZ"),
+        "stale completion from previous prompt leaked into output.\n{}",
+        capture.dump()
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn remote_access_disabled_for_git_clone_preview() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let stub_dir = temp_dir("git_clone_ssh_stub");
+    let marker = stub_dir.join("ssh_was_called");
+    let ssh_stub = stub_dir.join("ssh");
+    fs::write(
+        &ssh_stub,
+        format!("#!/bin/sh\necho called > '{}'\nexit 1\n", marker.display()),
+    )
+    .expect("write ssh stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ssh_stub, fs::Permissions::from_mode(0o755))
+            .expect("chmod ssh stub");
+    }
+
+    let rc = format!(
+        "export PATH='{}':\"$PATH\"\n",
+        stub_dir.display()
+    );
+    let keys: Vec<&[u8]> = b"git clone git@github.com:user/repo.git"
+        .iter()
+        .map(std::slice::from_ref)
+        .collect();
+
+    let res = capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"repo.git",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_remote_access_no",
+        &keys,
+        &rc,
+    );
+
+    let ssh_called = marker.exists();
+    let _ = fs::remove_dir_all(&stub_dir);
+
+    if let Err(reason) = res {
+        skip(&reason);
+        return;
+    }
+
+    assert!(
+        !ssh_called,
+        "typeahead preview invoked ssh during `git clone git@github.com:user/repo.git`!"
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn async_worker_cleans_up_on_exit() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let tmp_root = temp_dir("ta_cleanup_tmp");
+    let before_rc = format!("export TMPDIR='{}'\n", tmp_root.display());
+    let mut keys = typeahead_keys();
+    keys.push(b"\nexit\n");
+
+    let res = capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"SPCANDA01",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_worker_cleanup",
+        &keys,
+        &format!("{before_rc}{TYPEAHEAD_RC}"),
+    );
+
+    // Give zshexit a brief moment if needed before asserting.
+    let leftover: Vec<_> = fs::read_dir(&tmp_root)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("zsh-pulse-ta-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = fs::remove_dir_all(&tmp_root);
+
+    if let Err(reason) = res {
+        skip(&reason);
+        return;
+    }
+
+    assert!(
+        leftover.is_empty(),
+        "expected async worker runtime dirs to be removed on exit, found: {leftover:?}"
+    );
+}
+
+#[test]
 #[cfg(any(feature = "history", feature = "history-navigation"))]
 fn history_search_single_down_arrow_selects_next_candidate() {
     require_zsh_pty!();

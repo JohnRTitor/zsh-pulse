@@ -1620,3 +1620,131 @@ fn complete_builtin_tilde_expansion_preserves_tilde_slash() {
         "expected tilde slash prefix preserved in matches: {out}"
     );
 }
+
+/// The typeahead preview runs native completion asynchronously in a
+/// lazy-forked `zpty` worker with `zle -F` and NUL-delimited `compadd`
+/// replay, so slow completers (`nix run .#`, etc.) never freeze ZLE.
+/// `ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS` defaults to empty so `nix` works out
+/// of the box, and `remote-access` is disabled in the `list-choices`
+/// context so `git clone git@host:...` never runs `ssh` during previews.
+/// Tab completion is never affected.
+#[test]
+#[cfg(feature = "autocomplete")]
+fn typeahead_preview_defaults_to_async_with_no_skip_and_no_remote_access() {
+    require_zsh!();
+    let adapter = adapter_path();
+    let (ok, out) = run_zsh(
+        &format!(
+            "source {adapter}\n\
+             local ra='' raf=''\n\
+             zstyle -s ':completion:list-choices:*' remote-access ra\n\
+             zstyle -s ':completion:list-choices:*:files' remote-access raf\n\
+             print -r -- \"async=$_ZSH_PULSE_TYPEAHEAD_ASYNC debounce=$_ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS timeout=$_ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS skip=[${{_ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS[*]}}] budget=$_ZSH_PULSE_TYPEAHEAD_BUDGET_MS cooldown=$_ZSH_PULSE_TYPEAHEAD_SLOW_COOLDOWN ra=$ra raf=$raf\"",
+            adapter = adapter.display(),
+        ),
+        &[("ZSH_PULSE_AUTOSUGGEST", "0")],
+    );
+    assert!(ok, "zsh exited badly: {out}");
+    assert!(
+        out.contains("async=1")
+            && out.contains("debounce=50")
+            && out.contains("timeout=3000")
+            && out.contains("skip=[]")
+            && out.contains("budget=250")
+            && out.contains("cooldown=30")
+            && out.contains("ra=no")
+            && out.contains("raf=no"),
+        "unexpected typeahead defaults: {out}"
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn typeahead_preview_skip_list_and_async_settings_are_configurable() {
+    require_zsh!();
+    let adapter = adapter_path();
+    let (ok, out) = run_zsh(
+        &format!(
+            "source {adapter}\n\
+             print -r -- \"async=$_ZSH_PULSE_TYPEAHEAD_ASYNC debounce=$_ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS timeout=$_ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS skip=[${{_ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS[*]}}] budget=$_ZSH_PULSE_TYPEAHEAD_BUDGET_MS\"",
+            adapter = adapter.display(),
+        ),
+        &[
+            ("ZSH_PULSE_AUTOSUGGEST", "0"),
+            ("ZSH_PULSE_TYPEAHEAD_ASYNC", "0"),
+            ("ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS", "25"),
+            ("ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS", "1500"),
+            ("ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS", "docker kubectl"),
+            ("ZSH_PULSE_TYPEAHEAD_BUDGET_MS", "1200"),
+        ],
+    );
+    assert!(ok, "zsh exited badly: {out}");
+    assert!(
+        out.contains("async=0")
+            && out.contains("debounce=25")
+            && out.contains("timeout=1500")
+            && out.contains("skip=[docker kubectl]")
+            && out.contains("budget=1200"),
+        "expected configured async/skip/budget values: {out}"
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn typeahead_command_word_handles_assignments_wrappers_and_operators() {
+    require_zsh!();
+    let adapter = adapter_path();
+    let (ok, out) = run_zsh(
+        &format!(
+            "source {adapter}\n\
+             local REPLY\n\
+             for line in 'FOO=bar nix run .#' 'sudo -u root nix shell' 'echo ok && /usr/bin/git clone x' 'echo a | \\nix build'; do\n\
+               _zsh_pulse_typeahead_command_word \"$line\"\n\
+               print -r -- \"CMD=[$REPLY]\"\n\
+             done",
+            adapter = adapter.display(),
+        ),
+        &[("ZSH_PULSE_AUTOSUGGEST", "0")],
+    );
+    assert!(ok, "zsh exited badly: {out}");
+    let cmds: Vec<&str> = out.lines().filter(|l| l.starts_with("CMD=")).collect();
+    assert_eq!(
+        cmds,
+        vec!["CMD=[nix]", "CMD=[nix]", "CMD=[git]", "CMD=[nix]"],
+        "unexpected command extraction: {out}"
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn typeahead_sync_budget_zero_disables_cooldown_and_skip_clears_visible() {
+    require_zsh!();
+    let adapter = adapter_path();
+    let (ok, out) = run_zsh(
+        &format!(
+            "source {adapter}\n\
+             typeset -A compstate _lastcomp\n\
+             _main_complete() {{ :; }}\n\
+             _ZSH_PULSE_TYPEAHEAD_VISIBLE=1\n\
+             BUFFER='docker ps'\n\
+             _zsh_pulse_typeahead_widget\n\
+             print -r -- \"skip_vis=$_ZSH_PULSE_TYPEAHEAD_VISIBLE\"\n\
+             _ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS=()\n\
+             BUFFER='echo hi'\n\
+             _zsh_pulse_typeahead_widget\n\
+             print -r -- \"slow_count=${{#_ZSH_PULSE_TYPEAHEAD_SLOW}}\"",
+            adapter = adapter.display(),
+        ),
+        &[
+            ("ZSH_PULSE_AUTOSUGGEST", "0"),
+            ("ZSH_PULSE_TYPEAHEAD_ASYNC", "0"),
+            ("ZSH_PULSE_TYPEAHEAD_SKIP_COMMANDS", "docker"),
+            ("ZSH_PULSE_TYPEAHEAD_BUDGET_MS", "0"),
+        ],
+    );
+    assert!(ok, "zsh exited badly: {out}");
+    assert!(
+        out.contains("skip_vis=0") && out.contains("slow_count=0"),
+        "expected early skip to clear visible and BUDGET_MS=0 to disable timing: {out}"
+    );
+}
