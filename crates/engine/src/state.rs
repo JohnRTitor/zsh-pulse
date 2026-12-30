@@ -354,12 +354,13 @@ impl EngineState {
         cwd: Vec<u8>,
         context_prefix: Vec<u8>,
         word_index: usize,
+        base_query: Vec<u8>,
         items: Vec<completion::CachedItem>,
     ) {
         let mut guard = self.comp_cache.write().unwrap_or_else(|e| e.into_inner());
         guard
             .get_or_insert_with(CompletionCache::new)
-            .store(cwd, context_prefix, word_index, items);
+            .store(cwd, context_prefix, word_index, base_query, items);
     }
 
     /// Fuzzy-narrow cached completion items for `(cwd, context_prefix, word_index)`.

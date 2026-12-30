@@ -410,8 +410,11 @@ if (( has_autocomplete )); then
     zparseopts -a _dopt_ -D -E -- d: ld:
     _displ_name_=$_dopt_[2]
 
-    local -a _Dopt_=()
-    [[ -n $_displ_name_ ]] && _Dopt_=( -D $_displ_name_ )
+    local -a _Dopt_=() _tmp_displ_=()
+    if [[ -n $_displ_name_ ]]; then
+      _tmp_displ_=( "${(@PA)_displ_name_}" )
+      _Dopt_=( -D _tmp_displ_ )
+    fi
     builtin compadd -O _matches_ $_Dopt_ "$@"
     local -i _nmatches_=$#_matches_
 
@@ -425,7 +428,7 @@ if (( has_autocomplete )); then
     local _it
     local -a _sample
     if [[ -n $_displ_name_ ]]; then
-      _sample=( "${(@PA)_displ_name_}" )
+      _sample=( "${_tmp_displ_[@]}" )
     else
       _sample=( "${_matches_[@]}" )
     fi
@@ -436,7 +439,11 @@ if (( has_autocomplete )); then
     done
     local -i _col_w=$(( _max_len + 2 ))
     local -i _nmatches_per_line_=$(( _cols_avail / _col_w ))
-    (( _nmatches_per_line_ < 1 )) && _nmatches_per_line_=1
+    local -i _wrap_single_line=0
+    if (( _nmatches_per_line_ < 1 )); then
+      _nmatches_per_line_=1
+      _wrap_single_line=1
+    fi
     if [[ -n $_displ_name_ && $_dopt_[1] == -ld ]]; then
       _nmatches_per_line_=1
     fi
@@ -445,7 +452,7 @@ if (( has_autocomplete )); then
     local -i _total_new_lines_=$(( _new_heading_lines_ + _new_completion_lines_ ))
 
     # Everything fits.
-    if (( _total_new_lines_ + $compstate[list_lines] <= _ZSH_PULSE_MAX_LINES )); then
+    if (( ! _wrap_single_line && _total_new_lines_ + $compstate[list_lines] <= _ZSH_PULSE_MAX_LINES )); then
       builtin compadd "$_xopts_[@]" "$_dopt_[@]" "$@"
       local -i _ret_=$?
       _zsh_pulse_ta_record_compadd "$_xopts_[@]" "$_dopt_[@]" "$@"
@@ -457,6 +464,17 @@ if (( has_autocomplete )); then
       _displ_name_=_displ_
       _displ_=( "$_matches_[@]" )
       _dopt_=( -d $_displ_name_ )
+    else
+      _displ_name_=_tmp_displ_
+      _dopt_=( "$_dopt_[1]" _tmp_displ_ )
+    fi
+
+    # If a match needs more than one line, make each match fit exactly one.
+    if (( _wrap_single_line )); then
+      # WORKAROUND: zsh treats a display string exactly $COLUMNS wide as
+      # not fitting on one line.
+      set -A $_displ_name_ ${(@mr:COLUMNS-1:)${(PA)_displ_name_}[@]//$'\n'/\n}
+      _dopt_=( -ld $_displ_name_ )
     fi
 
     # Round down before subtracting, or the result is effectively rounded up.
@@ -1043,6 +1061,13 @@ if (( has_autocomplete )); then
 
   _zsh_pulse_typeahead_cache_ctx() {
     local buf=$1
+    local unsafe='*['\''"\$`;&|()]*'
+    if [[ $buf == ${~unsafe} ]]; then
+      _ZSH_PULSE_TA_CACHE_CTX=""
+      _ZSH_PULSE_TA_CACHE_WIDX=0
+      _ZSH_PULSE_TA_CACHE_QUERY=""
+      return 0
+    fi
     if [[ $buf != *' '* ]]; then
       _ZSH_PULSE_TA_CACHE_CTX=""
       _ZSH_PULSE_TA_CACHE_WIDX=0
@@ -1064,7 +1089,10 @@ if (( has_autocomplete )); then
     emulate -L zsh
     setopt extendedglob noglob
     _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
-    (( ${#_zsh_pulse_matches[@]} > 0 )) || return 2
+    if (( ${#_zsh_pulse_matches[@]} == 0 )); then
+      compstate[list]=''
+      return 2
+    fi
     compstate[insert]=''
     compstate[old_list]=''
     compstate[pattern_insert]=''

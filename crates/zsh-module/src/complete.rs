@@ -175,9 +175,22 @@ pub unsafe extern "C" fn complete_builtin(
                     .read_param_i64(c"_ZSH_PULSE_TA_CACHE_WIDX", &mut widx_scratch)
                     .unwrap_or(0)
                     .max(0) as usize;
-                let (items, groups) = parse_rec_stream(&data);
-                if !items.is_empty() {
-                    engine().cache_completions(cwd, ctx_buf.clone(), widx, items);
+                let (items, groups, truncated) = parse_rec_stream(&data);
+                let mut partial_scratch = Vec::new();
+                let partial = api
+                    .read_param_i64(c"_ZSH_PULSE_TA_APPLY_PARTIAL", &mut partial_scratch)
+                    .unwrap_or(0);
+                let mut base_query = Vec::new();
+                let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_QUERY", &mut base_query);
+                let cache_eligible = partial == 0
+                    && !truncated
+                    && !items.is_empty()
+                    && groups.len() == 1
+                    && !groups[0].has_files_opt
+                    && is_safe_cache_text(&ctx_buf)
+                    && is_safe_cache_text(&base_query);
+                if cache_eligible {
+                    engine().cache_completions(cwd, ctx_buf.clone(), widx, base_query, items);
                 }
                 if !groups.is_empty() {
                     let wrapper_refs = crate::extra_wrappers();
@@ -223,6 +236,9 @@ pub unsafe extern "C" fn complete_builtin(
             ) else {
                 return 1;
             };
+            if hits.is_empty() {
+                return 1;
+            }
             let mut match_cstrs = Vec::with_capacity(hits.len());
             let mut desc_cstrs = Vec::with_capacity(hits.len());
             for item in &hits {
@@ -447,13 +463,78 @@ fn opt_has_file_flag(opt: &[u8]) -> bool {
     false
 }
 
+/// Returns `true` when `bytes` contain no quotes, escapes, or shell control
+/// operators that would make simple space-based cache context splitting unsafe.
+fn is_safe_cache_text(bytes: &[u8]) -> bool {
+    !bytes.iter().any(|&b| {
+        matches!(
+            b,
+            b'\'' | b'"' | b'\\' | b'$' | b'`' | b';' | b'|' | b'&' | b'('
+        )
+    })
+}
+
+/// Returns `true` when a `compadd` option token consumes the next argument token
+/// (handles standalone flags like `-S` as well as combined short flags like `-fS`).
+fn opt_takes_next_arg(opt: &[u8]) -> bool {
+    if opt == b"-ld" {
+        return true;
+    }
+    if opt.len() < 2 || opt[0] != b'-' || opt[1] == b'-' {
+        return false;
+    }
+    let last = opt[opt.len() - 1];
+    matches!(
+        last,
+        b'P' | b'S'
+            | b'p'
+            | b's'
+            | b'i'
+            | b'I'
+            | b'd'
+            | b'r'
+            | b'R'
+            | b'W'
+            | b'F'
+            | b'M'
+            | b'E'
+            | b'O'
+            | b'D'
+            | b'A'
+    ) && !opt[1..opt.len() - 1].iter().any(|&b| {
+        matches!(
+            b,
+            b'P' | b'S'
+                | b'p'
+                | b's'
+                | b'i'
+                | b'I'
+                | b'd'
+                | b'J'
+                | b'V'
+                | b'X'
+                | b'x'
+                | b'r'
+                | b'R'
+                | b'W'
+                | b'F'
+                | b'M'
+                | b'E'
+                | b'O'
+                | b'D'
+                | b'A'
+        )
+    })
+}
+
 /// Parse NUL-delimited `REC` records written by `_zsh_pulse_ta_record_compadd`
-/// into both cached completion items (capped at 512) and raw `RecGroup` records
-/// for passive subcommand learning.
-fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion::RecGroup>) {
+/// into cached completion items (capped at 512), raw `RecGroup` records for
+/// passive subcommand learning, and whether the item cache cap was hit.
+fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion::RecGroup>, bool) {
     let mut fields = data.split(|&b| b == 0);
     let mut items = Vec::new();
     let mut groups = Vec::new();
+    let mut truncated = false;
     while let Some(tag) = fields.next() {
         if tag.is_empty() {
             continue;
@@ -469,10 +550,10 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
         let mut group = String::new();
         let mut tag_name = String::new();
         let mut has_files_opt = false;
-        let mut expect_kind: u8 = 0; // 1 = -X/-x heading, 2 = -J/-V tag
+        let mut expect_kind: u8 = 0; // 1 = -X/-x heading, 2 = -J/-V tag, 3 = skip value
         for _ in 0..n_opts {
             let Some(opt) = fields.next() else {
-                return (items, groups);
+                return (items, groups, truncated);
             };
             match expect_kind {
                 1 => {
@@ -482,6 +563,10 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
                 }
                 2 => {
                     tag_name = String::from_utf8_lossy(opt).into_owned();
+                    expect_kind = 0;
+                    continue;
+                }
+                3 => {
                     expect_kind = 0;
                     continue;
                 }
@@ -495,8 +580,13 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
                 group = String::from_utf8_lossy(rest).into_owned();
             } else if let Some(rest) = opt.strip_prefix(b"-J").or_else(|| opt.strip_prefix(b"-V")) {
                 tag_name = String::from_utf8_lossy(rest).into_owned();
-            } else if opt_has_file_flag(opt) {
-                has_files_opt = true;
+            } else {
+                if opt_has_file_flag(opt) {
+                    has_files_opt = true;
+                }
+                if opt_takes_next_arg(opt) {
+                    expect_kind = 3;
+                }
             }
         }
         let disp_flag = fields.next().unwrap_or(&[]);
@@ -509,7 +599,7 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
         let mut disps = Vec::with_capacity(n_disp.min(128));
         for _ in 0..n_disp {
             let Some(d) = fields.next() else {
-                return (items, groups);
+                return (items, groups, truncated);
             };
             disps.push(String::from_utf8_lossy(d).into_owned());
         }
@@ -521,7 +611,7 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
         let mut rec_matches = Vec::with_capacity(n_matches.min(300));
         for idx in 0..n_matches {
             let Some(m) = fields.next() else {
-                return (items, groups);
+                return (items, groups, truncated);
             };
             let value = String::from_utf8_lossy(m).into_owned();
             if items.len() < 512 {
@@ -531,6 +621,8 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
                     display,
                     group: group.clone(),
                 });
+            } else {
+                truncated = true;
             }
             if rec_matches.len() <= 300 {
                 rec_matches.push(value);
@@ -546,5 +638,49 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
             });
         }
     }
-    (items, groups)
+    (items, groups, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rec_stream_skips_values_for_value_taking_flags() {
+        // REC \0 5 \0 -S \0 -f \0 -P \0 -J \0 -fQ \0 "" \0 0 \0 1 \0 foo \0
+        let stream = b"REC\05\0-S\0-f\0-P\0-J\0-fS\0\00\01\0foo\0";
+        let (items, groups, truncated) = parse_rec_stream(stream);
+        assert!(!truncated);
+        assert_eq!(items.len(), 1);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].tag.is_empty(), "-J consumed by -P must not set tag");
+        assert!(groups[0].has_files_opt, "-fS must still detect -f");
+
+        let no_file = b"REC\04\0-S\0-f\0-P\0-J\0\00\01\0foo\0";
+        let (_, groups2, _) = parse_rec_stream(no_file);
+        assert!(!groups2[0].has_files_opt, "-f consumed by -S must not set has_files_opt");
+        assert!(groups2[0].tag.is_empty());
+    }
+
+    #[test]
+    fn parse_rec_stream_marks_truncated_when_over_item_cap() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"REC\00\0\00\0520\0");
+        for i in 0..520 {
+            stream.extend_from_slice(format!("item{i}\0").as_bytes());
+        }
+        let (items, _, truncated) = parse_rec_stream(&stream);
+        assert_eq!(items.len(), 512);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn safe_cache_text_rejects_quotes_and_operators() {
+        assert!(is_safe_cache_text(b"nix build "));
+        assert!(is_safe_cache_text(b"git"));
+        assert!(!is_safe_cache_text(b"ls \"my dir/"));
+        assert!(!is_safe_cache_text(b"ls foo\\ "));
+        assert!(!is_safe_cache_text(b"echo $HOME"));
+        assert!(!is_safe_cache_text(b"a | b"));
+    }
 }

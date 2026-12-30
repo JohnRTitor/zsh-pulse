@@ -31,8 +31,20 @@ pub struct CacheEntry {
     pub cwd: Vec<u8>,
     pub context_prefix: Vec<u8>,
     pub word_index: usize,
+    pub base_query: Vec<u8>,
     pub created_at: Instant,
     pub items: Vec<CachedItem>,
+}
+
+/// Delimiters that commonly trigger a different completer stage (e.g. Nix flake
+/// refs `github:nixos/nixpkgs#hello`, paths `/etc/`, `user@host:`, `--flag=val`).
+fn contains_stage_delimiter(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| {
+        matches!(
+            b,
+            b'/' | b':' | b'#' | b'@' | b'=' | b',' | b'~' | b'$' | b'\\' | b'\'' | b'"'
+        )
+    })
 }
 
 /// Bounded in-memory LRU-like cache of completion candidate batches.
@@ -57,9 +69,17 @@ impl CompletionCache {
         cwd: Vec<u8>,
         context_prefix: Vec<u8>,
         word_index: usize,
+        base_query: Vec<u8>,
         items: Vec<CachedItem>,
     ) {
-        self.store_at(cwd, context_prefix, word_index, items, Instant::now());
+        self.store_at(
+            cwd,
+            context_prefix,
+            word_index,
+            base_query,
+            items,
+            Instant::now(),
+        );
     }
 
     pub fn store_at(
@@ -67,6 +87,7 @@ impl CompletionCache {
         cwd: Vec<u8>,
         context_prefix: Vec<u8>,
         word_index: usize,
+        base_query: Vec<u8>,
         items: Vec<CachedItem>,
         now: Instant,
     ) {
@@ -80,6 +101,7 @@ impl CompletionCache {
             cwd,
             context_prefix,
             word_index,
+            base_query,
             created_at: now,
             items,
         });
@@ -87,6 +109,10 @@ impl CompletionCache {
 
     /// Fuzzy-filter the cached batch matching `(cwd, context_prefix, word_index)`
     /// against `word_query`, returning up to `max_items` ranked items.
+    ///
+    /// Returns `None` unless the entry is fresh, `word_query` strictly extends
+    /// `base_query` without introducing a stage delimiter, and at least one item
+    /// matches — ensuring the caller falls back to the native `zpty` worker.
     pub fn narrow(
         &self,
         cwd: &[u8],
@@ -119,14 +145,17 @@ impl CompletionCache {
                 && e.context_prefix == context_prefix
                 && e.word_index == word_index
                 && now.duration_since(e.created_at) < CACHE_TTL
+                && word_query.starts_with(&e.base_query)
+                && !contains_stage_delimiter(&word_query[e.base_query.len()..])
         })?;
 
         if max_items == 0 {
-            return Some(Vec::new());
+            return None;
         }
 
         if word_query.is_empty() {
-            return Some(entry.items.iter().take(max_items).collect());
+            let items: Vec<&CachedItem> = entry.items.iter().take(max_items).collect();
+            return (!items.is_empty()).then_some(items);
         }
 
         let ranked = ranking::rank_top_k(
@@ -135,6 +164,9 @@ impl CompletionCache {
             word_query,
             max_items,
         );
+        if ranked.is_empty() {
+            return None;
+        }
         Some(ranked.into_iter().map(|sc| &entry.items[sc.index]).collect())
     }
 }
@@ -151,6 +183,7 @@ mod tests {
             b"/repo".to_vec(),
             b"git ".to_vec(),
             1,
+            b"".to_vec(),
             vec![
                 CachedItem {
                     value: "checkout".into(),
@@ -177,12 +210,82 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].value, "checkout");
 
+        // Zero-match fuzzy filter must return None so the worker runs.
+        assert!(
+            cache
+                .narrow_at(b"/repo", b"git ", 1, b"zzzzz", 5, now)
+                .is_none()
+        );
+
         // Expired entry is ignored.
         assert!(
             cache
-                .narrow_at(b"/repo", b"git ", 1, b"ch", 5, now + CACHE_TTL + Duration::from_secs(1))
+                .narrow_at(
+                    b"/repo",
+                    b"git ",
+                    1,
+                    b"ch",
+                    5,
+                    now + CACHE_TTL + Duration::from_secs(1)
+                )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn requires_base_query_extension_and_rejects_stage_delimiters() {
+        let mut cache = CompletionCache::new();
+        let now = Instant::now();
+        cache.store_at(
+            b"/repo".to_vec(),
+            b"nix build ".to_vec(),
+            2,
+            b"g".to_vec(),
+            vec![
+                CachedItem {
+                    value: "github".into(),
+                    display: "github".into(),
+                    group: "nix".into(),
+                },
+                CachedItem {
+                    value: "gitlab".into(),
+                    display: "gitlab".into(),
+                    group: "nix".into(),
+                },
+            ],
+            now,
+        );
+
+        // Strict extension without stage delimiter hits.
+        assert!(
+            cache
+                .narrow_at(b"/repo", b"nix build ", 2, b"git", 5, now)
+                .is_some()
+        );
+        // Switching to a different prefix or shortening below base_query misses.
+        assert!(
+            cache
+                .narrow_at(b"/repo", b"nix build ", 2, b"l", 5, now)
+                .is_none()
+        );
+        assert!(
+            cache
+                .narrow_at(b"/repo", b"nix build ", 2, b"", 5, now)
+                .is_none()
+        );
+        // Introducing stage delimiters (:, /, #) misses so the worker re-evaluates.
+        for q in [
+            b"github:".as_slice(),
+            b"github/foo".as_slice(),
+            b"github#hello".as_slice(),
+        ] {
+            assert!(
+                cache
+                    .narrow_at(b"/repo", b"nix build ", 2, q, 5, now)
+                    .is_none(),
+                "expected miss for {q:?}"
+            );
+        }
     }
 
     #[test]
@@ -195,6 +298,11 @@ mod tests {
                 format!("cmd{i} ").into_bytes(),
                 1,
                 Vec::new(),
+                vec![CachedItem {
+                    value: format!("item{i}"),
+                    display: format!("item{i}"),
+                    group: String::new(),
+                }],
                 now,
             );
         }

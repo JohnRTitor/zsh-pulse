@@ -2829,3 +2829,175 @@ fn history_navigation_multiline_with_backslash_continuations() {
         capture.dump()
     );
 }
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn typeahead_truncated_batch_does_not_block_worker() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let rc = r#"
+autoload -Uz compinit && compinit -u -d "$ZDOTDIR/.zcompdump"
+_sp_trunc() {
+  local -a items=()
+  local i
+  for i in {01..25}; do
+    items+=( "SPITEM$i" )
+  done
+  items+=( "SPSTATUS" )
+  compadd -l -J items -a items
+}
+compdef _sp_trunc sp-trunc
+"#;
+
+    let keys: Vec<&[u8]> = b"sp-trunc SPSTAT"
+        .iter()
+        .map(std::slice::from_ref)
+        .collect();
+    let last = keys.len() - 1;
+    let capture = match capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"SPSTATUS",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_truncated_cache",
+        &keys,
+        rc,
+    ) {
+        Ok(capture) => capture,
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+    };
+
+    assert!(
+        capture.contains(MODULE_LOADED.as_bytes()),
+        "the module did not load"
+    );
+    assert!(
+        capture.segment_contains(last, b"SPSTATUS"),
+        "truncated cache blocked worker from returning SPSTATUS.\n{}",
+        capture.dump()
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn typeahead_stage_transition_does_not_stick_on_file_cache() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let rc = r#"
+autoload -Uz compinit && compinit -u -d "$ZDOTDIR/.zcompdump"
+_sp_stage() {
+  local cur="${words[CURRENT]}"
+  local -a suggestions=()
+  if [[ $cur == *'#'* ]]; then
+    suggestions=( "github:nixos/nixpkgs#hello" "github:nixos/nixpkgs#hello-cpp" )
+    compadd -J nix -S '' -a suggestions
+  else
+    suggestions=( "alpha" "beta" )
+    compadd -J nix -f -a suggestions
+  fi
+}
+compdef _sp_stage sp-stage
+"#;
+
+    let keys: Vec<&[u8]> = b"sp-stage github:nixos/nixpkgs#hel"
+        .iter()
+        .map(std::slice::from_ref)
+        .collect();
+    let last = keys.len() - 1;
+    let capture = match capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"hello-cpp",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_stage_transition",
+        &keys,
+        rc,
+    ) {
+        Ok(capture) => capture,
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+    };
+
+    assert!(
+        capture.contains(MODULE_LOADED.as_bytes()),
+        "the module did not load"
+    );
+    assert!(
+        capture.segment_contains(last, b"hello-cpp"),
+        "first-stage -f cache blocked second-stage '#' completion.\n{}",
+        capture.dump()
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn typeahead_compadd_d_preserves_descriptions_when_filtered() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let rc = r#"
+autoload -Uz compinit && compinit -u -d "$ZDOTDIR/.zcompdump"
+_sp_desc() {
+  local -a vals=(alpha beta gamma)
+  local -a descs=("alpha -- FIRST" "beta -- SECOND" "gamma -- THIRD")
+  compadd -d descs -a vals
+}
+compdef _sp_desc sp-desc
+"#;
+
+    let keys: Vec<&[u8]> = b"sp-desc g"
+        .iter()
+        .map(std::slice::from_ref)
+        .collect();
+    let last = keys.len() - 1;
+    let capture = match capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"THIRD",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_compadd_d_desc",
+        &keys,
+        rc,
+    ) {
+        Ok(capture) => capture,
+        Err(reason) => {
+            skip(&reason);
+            return;
+        }
+    };
+
+    assert!(
+        capture.contains(MODULE_LOADED.as_bytes()),
+        "the module did not load"
+    );
+    assert!(
+        capture.segment_contains(last, b"THIRD"),
+        "compadd -O -D mutated display array and stripped gamma's description.\n{}",
+        capture.dump()
+    );
+}
