@@ -2401,6 +2401,124 @@ fn async_worker_cleans_up_on_exit() {
 }
 
 #[test]
+#[cfg(all(
+    feature = "autocomplete",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn async_worker_ipc_creates_no_tmp_dir() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let tmp_root = temp_dir("ta_ipc_no_tmp");
+    let before_rc = format!(
+        "export TMPDIR='{}'\nexport XDG_RUNTIME_DIR='{}'\n",
+        tmp_root.display(),
+        tmp_root.display()
+    );
+    let keys = typeahead_keys();
+    let capture = match capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"SPCANDA01",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_ipc_no_tmp",
+        &keys,
+        &format!("{before_rc}{TYPEAHEAD_RC}"),
+    ) {
+        Ok(c) => c,
+        Err(reason) => {
+            let _ = fs::remove_dir_all(&tmp_root);
+            skip(&reason);
+            return;
+        }
+    };
+
+    let found: Vec<_> = fs::read_dir(&tmp_root)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("zsh-pulse-ta-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = fs::remove_dir_all(&tmp_root);
+
+    assert!(
+        capture.contains(b"SPCANDA01"),
+        "expected typeahead preview via in-memory IPC"
+    );
+    assert!(
+        found.is_empty(),
+        "expected zero zsh-pulse-ta-* temp dirs with in-memory IPC, found: {found:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "autocomplete")]
+fn async_fallback_survives_deleted_dir_without_error() {
+    require_zsh_pty!();
+    let Some(term) = colour_terminal() else {
+        skip("no terminal type with standard xterm colour capabilities was found");
+        return;
+    };
+
+    let tmp_root = temp_dir("ta_fallback_del");
+    let before_rc = format!(
+        "export ZSH_PULSE_TA_IPC=0\nexport TMPDIR='{}'\nexport XDG_RUNTIME_DIR='{}'\n",
+        tmp_root.display(),
+        tmp_root.display()
+    );
+    // Start worker, remove its temp dir while it's still running, then trigger completion.
+    let rc = format!(
+        "{before_rc}{TYPEAHEAD_RC}\n\
+         _rm_ta_dir() {{ command rm -rf -- \"$_ZSH_PULSE_TA_DIR\"; }}\n\
+         zle -N _rm_ta_dir\n\
+         bindkey '^G' _rm_ta_dir\n"
+    );
+    let mut keys: Vec<&[u8]> = vec![b"\x07"];
+    keys.extend(typeahead_keys());
+
+    let capture = match capture_keys(
+        &Scenario {
+            typed: String::new(),
+            wait_for: b"SPCANDA01",
+            load_module: true,
+            count: 1,
+        },
+        term.name,
+        "typeahead_fallback_deleted_dir",
+        &keys,
+        &rc,
+    ) {
+        Ok(c) => c,
+        Err(reason) => {
+            let _ = fs::remove_dir_all(&tmp_root);
+            skip(&reason);
+            return;
+        }
+    };
+    let _ = fs::remove_dir_all(&tmp_root);
+
+    assert!(
+        !capture.contains(b"no such file or directory"),
+        "fallback leaked redirection error after dir removal:\n{}",
+        capture.dump()
+    );
+    assert!(
+        capture.contains(b"SPCANDA01"),
+        "expected fallback to recreate deleted dir and serve preview:\n{}",
+        capture.dump()
+    );
+}
+
+#[test]
 #[cfg(any(feature = "history", feature = "history-navigation"))]
 fn history_search_single_down_arrow_selects_next_candidate() {
     require_zsh_pty!();

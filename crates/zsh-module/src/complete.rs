@@ -11,6 +11,10 @@ struct CompleteScratch {
     cursor_bytes: Vec<u8>,
     offsets: Vec<u32>,
     ghost_buf: Vec<u8>,
+    #[cfg(feature = "autocomplete")]
+    ipc_buf: Vec<u8>,
+    #[cfg(feature = "autocomplete")]
+    ipc_field: Vec<u8>,
 }
 
 impl CompleteScratch {
@@ -20,6 +24,10 @@ impl CompleteScratch {
             cursor_bytes: Vec::new(),
             offsets: Vec::new(),
             ghost_buf: Vec::new(),
+            #[cfg(feature = "autocomplete")]
+            ipc_buf: Vec::new(),
+            #[cfg(feature = "autocomplete")]
+            ipc_field: Vec::new(),
         }
     }
 }
@@ -63,6 +71,20 @@ pub unsafe extern "C" fn complete_builtin(
         let mut cache_clear = false;
         let mut cache_narrow = false;
         let mut cache_store_file: Option<std::path::PathBuf> = None;
+        #[cfg(feature = "autocomplete")]
+        let mut ta_ipc_init = false;
+        #[cfg(feature = "autocomplete")]
+        let mut ta_req_write = false;
+        #[cfg(feature = "autocomplete")]
+        let mut ta_req_read = false;
+        #[cfg(feature = "autocomplete")]
+        let mut ta_req_has_newer: Option<u64> = None;
+        #[cfg(feature = "autocomplete")]
+        let mut ta_reply_reset = false;
+        #[cfg(feature = "autocomplete")]
+        let mut ta_reply_commit = false;
+        #[cfg(feature = "autocomplete")]
+        let mut ta_reply_store = false;
         let mut set_cwd = false;
         let mut record_exit: Option<i32> = None;
 
@@ -115,6 +137,25 @@ pub unsafe extern "C" fn complete_builtin(
                     if let Ok(s) = std::str::from_utf8(p) {
                         cache_store_file = Some(std::path::PathBuf::from(s));
                     }
+                } else {
+                    #[cfg(feature = "autocomplete")]
+                    if bytes == b"--ta-ipc-init" {
+                        ta_ipc_init = true;
+                    } else if bytes == b"--ta-req-write" {
+                        ta_req_write = true;
+                    } else if bytes == b"--ta-req-read" {
+                        ta_req_read = true;
+                    } else if let Some(g) = bytes.strip_prefix(b"--ta-req-has-newer=") {
+                        if let Ok(s) = std::str::from_utf8(g) {
+                            ta_req_has_newer = s.parse::<u64>().ok();
+                        }
+                    } else if bytes == b"--ta-reply-reset" {
+                        ta_reply_reset = true;
+                    } else if bytes == b"--ta-reply-commit" {
+                        ta_reply_commit = true;
+                    } else if bytes == b"--ta-reply-store" {
+                        ta_reply_store = true;
+                    }
                 }
             }
         }
@@ -122,6 +163,102 @@ pub unsafe extern "C" fn complete_builtin(
         if cache_clear {
             engine().clear_completion_cache();
             return 0;
+        }
+
+        #[cfg(feature = "autocomplete")]
+        {
+            if ta_ipc_init {
+                let Some((req_fd, reply_fd)) = crate::ipc::init() else {
+                    return 1;
+                };
+                let req_s = std::ffi::CString::new(req_fd.to_string()).unwrap_or_default();
+                let reply_s = std::ffi::CString::new(reply_fd.to_string()).unwrap_or_default();
+                api.set_param_array(c"_ZSH_PULSE_TA_IPC_FDS", &[&req_s, &reply_s]);
+                return 0;
+            }
+            if ta_req_write {
+                let Ok(mut scratch) = COMPLETE_SCRATCH.lock() else {
+                    return 1;
+                };
+                let CompleteScratch {
+                    ipc_buf, ipc_field, ..
+                } = &mut *scratch;
+                ipc_buf.clear();
+
+                let generation = api
+                    .read_param_i64(c"_ZSH_PULSE_TA_GEN", ipc_field)
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                if generation == 0 {
+                    return 1;
+                }
+
+                let mut push_field = |name: &std::ffi::CStr, default: &[u8]| {
+                    ipc_field.clear();
+                    if api.read_param_bytes(name, ipc_field).is_some() && !ipc_field.is_empty() {
+                        ipc_buf.extend_from_slice(ipc_field);
+                    } else {
+                        ipc_buf.extend_from_slice(default);
+                    }
+                    ipc_buf.push(0);
+                };
+                push_field(c"_ZSH_PULSE_TA_GEN", b"0");
+                push_field(c"PWD", b"");
+                push_field(c"LINES", b"24");
+                push_field(c"BUFFERLINES", b"1");
+                push_field(c"COLUMNS", b"80");
+                push_field(c"CURSOR", b"0");
+                push_field(c"BUFFER", b"");
+                // Remove trailing NUL separator after the last field.
+                let _ = ipc_buf.pop();
+
+                return if crate::ipc::write_req(generation, ipc_buf) {
+                    0
+                } else {
+                    1
+                };
+            }
+            if ta_req_read {
+                let Ok(mut scratch) = COMPLETE_SCRATCH.lock() else {
+                    return 1;
+                };
+                if !crate::ipc::read_req(&mut scratch.ipc_buf) {
+                    return 1;
+                }
+                let mut fields: Vec<std::ffi::CString> = Vec::with_capacity(7);
+                for part in scratch.ipc_buf.splitn(7, |&b| b == 0) {
+                    fields.push(std::ffi::CString::new(part).unwrap_or_default());
+                }
+                if fields.len() != 7 {
+                    return 1;
+                }
+                let refs: Vec<&std::ffi::CStr> = fields.iter().map(|s| s.as_c_str()).collect();
+                api.set_param_array(c"_ZSH_PULSE_TA_REQ_FIELDS", &refs);
+                return 0;
+            }
+            if let Some(last_gen) = ta_req_has_newer {
+                return if crate::ipc::has_newer_req(last_gen) {
+                    0
+                } else {
+                    1
+                };
+            }
+            if ta_reply_reset {
+                return if crate::ipc::reply_reset() { 0 } else { 1 };
+            }
+            if ta_reply_commit {
+                return if crate::ipc::reply_commit() { 0 } else { 1 };
+            }
+            if ta_reply_store {
+                let Ok(mut scratch) = COMPLETE_SCRATCH.lock() else {
+                    return 1;
+                };
+                if !crate::ipc::reply_read_and_rewind(&mut scratch.ipc_buf) {
+                    return 1;
+                }
+                store_reply_bytes(api, &scratch.ipc_buf);
+                return 0;
+            }
         }
 
         if set_cwd {
@@ -164,50 +301,7 @@ pub unsafe extern "C" fn complete_builtin(
         // AND passively feed the dynamic SubcommandRegistry (zero extra forks/queries).
         if let Some(reply_path) = cache_store_file {
             if let Ok(data) = std::fs::read(&reply_path) {
-                let cwd = api
-                    .get_param_string(c"PWD")
-                    .map(String::into_bytes)
-                    .unwrap_or_default();
-                let mut ctx_buf = Vec::new();
-                let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_CTX", &mut ctx_buf);
-                let mut widx_scratch = Vec::new();
-                let widx = api
-                    .read_param_i64(c"_ZSH_PULSE_TA_CACHE_WIDX", &mut widx_scratch)
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                let (items, groups, truncated) = parse_rec_stream(&data);
-                let mut partial_scratch = Vec::new();
-                let partial = api
-                    .read_param_i64(c"_ZSH_PULSE_TA_APPLY_PARTIAL", &mut partial_scratch)
-                    .unwrap_or(0);
-                let mut base_query = Vec::new();
-                let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_QUERY", &mut base_query);
-                let cache_eligible = partial == 0
-                    && !truncated
-                    && !items.is_empty()
-                    && groups.len() == 1
-                    && !groups[0].has_files_opt
-                    && is_safe_cache_text(&ctx_buf)
-                    && is_safe_cache_text(&base_query);
-                if cache_eligible {
-                    engine().cache_completions(cwd, ctx_buf.clone(), widx, base_query, items);
-                }
-                if !groups.is_empty() {
-                    let wrapper_refs = crate::extra_wrappers();
-                    if let Some((cmd, parents)) =
-                        completion::parse_command_and_parents(&ctx_buf, wrapper_refs)
-                    {
-                        let path_env = api.get_param_string(c"PATH").map(String::into_bytes);
-                        for grp in &groups {
-                            engine().learn_subcommands(
-                                &cmd,
-                                &parents,
-                                grp,
-                                path_env.as_deref(),
-                            );
-                        }
-                    }
-                }
+                store_reply_bytes(api, &data);
             }
             return 0;
         }
@@ -639,6 +733,47 @@ fn parse_rec_stream(data: &[u8]) -> (Vec<completion::CachedItem>, Vec<completion
         }
     }
     (items, groups, truncated)
+}
+
+fn store_reply_bytes(api: &zsh_abi::Api, data: &[u8]) {
+    let cwd = api
+        .get_param_string(c"PWD")
+        .map(String::into_bytes)
+        .unwrap_or_default();
+    let mut ctx_buf = Vec::new();
+    let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_CTX", &mut ctx_buf);
+    let mut widx_scratch = Vec::new();
+    let widx = api
+        .read_param_i64(c"_ZSH_PULSE_TA_CACHE_WIDX", &mut widx_scratch)
+        .unwrap_or(0)
+        .max(0) as usize;
+    let (items, groups, truncated) = parse_rec_stream(data);
+    let mut partial_scratch = Vec::new();
+    let partial = api
+        .read_param_i64(c"_ZSH_PULSE_TA_APPLY_PARTIAL", &mut partial_scratch)
+        .unwrap_or(0);
+    let mut base_query = Vec::new();
+    let _ = api.read_param_bytes(c"_ZSH_PULSE_TA_CACHE_QUERY", &mut base_query);
+    let cache_eligible = partial == 0
+        && !truncated
+        && !items.is_empty()
+        && groups.len() == 1
+        && !groups[0].has_files_opt
+        && is_safe_cache_text(&ctx_buf)
+        && is_safe_cache_text(&base_query);
+    if cache_eligible {
+        engine().cache_completions(cwd, ctx_buf.clone(), widx, base_query, items);
+    }
+    if !groups.is_empty() {
+        let wrapper_refs = crate::extra_wrappers();
+        if let Some((cmd, parents)) = completion::parse_command_and_parents(&ctx_buf, wrapper_refs)
+        {
+            let path_env = api.get_param_string(c"PATH").map(String::into_bytes);
+            for grp in &groups {
+                engine().learn_subcommands(&cmd, &parents, grp, path_env.as_deref());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

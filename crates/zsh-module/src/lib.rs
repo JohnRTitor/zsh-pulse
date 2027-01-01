@@ -45,6 +45,9 @@ pub mod highlight;
 #[cfg(feature = "highlight")]
 pub use highlight::{BUILTIN_FULL, highlight_builtin, published_spans};
 
+#[cfg(feature = "autocomplete")]
+pub mod ipc;
+
 #[cfg(any(
     feature = "autocomplete",
     feature = "history",

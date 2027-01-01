@@ -147,6 +147,9 @@ if (( has_autocomplete )); then
 
   # Async worker state.
   typeset -g _ZSH_PULSE_TA_DIR=""
+  typeset -gi _ZSH_PULSE_TA_USE_IPC=0
+  typeset -gi _ZSH_PULSE_TA_REPLY_FD=-1
+  typeset -ga _ZSH_PULSE_TA_IPC_FDS=()
   typeset -g _ZSH_PULSE_TA_PTY="zsh-pulse-ta-$$"
   typeset -gi _ZSH_PULSE_TA_FD=-1
   typeset -gi _ZSH_PULSE_TA_PID=0
@@ -219,7 +222,9 @@ if (( has_autocomplete )); then
   # with zero `eval`/`source`.
   _zsh_pulse_ta_record_compadd() {
     (( _ZSH_PULSE_TA_CAPTURING && ZSH_SUBSHELL == _ZSH_PULSE_TA_BASE_SUBSHELL )) || return 0
-    [[ -n $_ZSH_PULSE_TA_OUT ]] || return 0
+    if (( ! _ZSH_PULSE_TA_USE_IPC )) && [[ -z $_ZSH_PULSE_TA_OUT ]]; then
+      return 0
+    fi
 
     local -a rec_opts=() disp_vals=() match_vals=()
     local disp_flag=""
@@ -301,14 +306,27 @@ if (( has_autocomplete )); then
     fi
 
     # Write: REC \0 n_opts \0 opts... \0 disp_flag \0 n_disp \0 disp... \0 n_matches \0 matches... \0
-    {
-      print -rn -- $'REC\0'"${#rec_opts}"$'\0'
-      (( ${#rec_opts} > 0 )) && printf '%s\0' "${rec_opts[@]}"
-      print -rn -- "${disp_flag}"$'\0'"${#disp_vals}"$'\0'
-      (( ${#disp_vals} > 0 )) && printf '%s\0' "${disp_vals[@]}"
-      print -rn -- "${#match_vals}"$'\0'
-      (( ${#match_vals} > 0 )) && printf '%s\0' "${match_vals[@]}"
-    } >> "$_ZSH_PULSE_TA_OUT"
+    if (( _ZSH_PULSE_TA_USE_IPC )); then
+      {
+        print -rn -- $'REC\0'"${#rec_opts}"$'\0'
+        (( ${#rec_opts} > 0 )) && printf '%s\0' "${rec_opts[@]}"
+        print -rn -- "${disp_flag}"$'\0'"${#disp_vals}"$'\0'
+        (( ${#disp_vals} > 0 )) && printf '%s\0' "${disp_vals[@]}"
+        print -rn -- "${#match_vals}"$'\0'
+        (( ${#match_vals} > 0 )) && printf '%s\0' "${match_vals[@]}"
+      } >&$_ZSH_PULSE_TA_REPLY_FD
+    else
+      {
+        {
+          print -rn -- $'REC\0'"${#rec_opts}"$'\0'
+          (( ${#rec_opts} > 0 )) && printf '%s\0' "${rec_opts[@]}"
+          print -rn -- "${disp_flag}"$'\0'"${#disp_vals}"$'\0'
+          (( ${#disp_vals} > 0 )) && printf '%s\0' "${disp_vals[@]}"
+          print -rn -- "${#match_vals}"$'\0'
+          (( ${#match_vals} > 0 )) && printf '%s\0' "${match_vals[@]}"
+        } >> "$_ZSH_PULSE_TA_OUT"
+      } 2>/dev/null
+    fi
   }
 
   # `compadd` wrapper that keeps the preview within the line cap.
@@ -709,7 +727,8 @@ if (( has_autocomplete )); then
   # -------------------------------------------------------------------------
   _zsh_pulse_typeahead_ensure_dir() {
     if [[ -z $_ZSH_PULSE_TA_DIR || ! -d $_ZSH_PULSE_TA_DIR ]]; then
-      _ZSH_PULSE_TA_DIR="${TMPDIR:-/tmp}/zsh-pulse-ta-$$"
+      local base="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+      _ZSH_PULSE_TA_DIR="${base%/}/zsh-pulse-ta-$$"
       if (( _ZSH_PULSE_TA_HAS_ZF )); then
         zf_mkdir -m 0700 -p -- "$_ZSH_PULSE_TA_DIR" 2>/dev/null || return 1
       else
@@ -748,13 +767,16 @@ if (( has_autocomplete )); then
   _zsh_pulse_typeahead_worker_loop() {
     setopt localoptions no_monitor no_notify extendedglob noglob
     typeset -gi _ZSH_PULSE_TA_IS_WORKER=1
-    local req_file=$1 reply_file=$2 debounce_ms=$3 timeout_ms=$4
+    # Never run inherited parent zshexit hooks (such as temp-dir cleanup).
+    zshexit_functions=()
+    local debounce_ms=$1 timeout_ms=$2 use_ipc=${3:-0} req_file=${4:-} reply_file=${5:-}
     local reply_tmp="${reply_file}.tmp"
     local worker_pid=$sysparams[pid]
     local -F debounce_s=$(( debounce_ms / 1000.0 ))
     local req newer last_pwd="" last_done_gen=""
     local w_gen w_pwd w_lines w_buflines w_cols w_cur w_buf
     local _ZSH_PULSE_TA_REPLY_TMP=$reply_tmp
+    local -a _ZSH_PULSE_TA_REQ_FIELDS=()
     local _ZSH_PULSE_TA_W_BUF="" _ZSH_PULSE_TA_W_LINES="" _ZSH_PULSE_TA_W_BUFLINES=""
     local -i _ZSH_PULSE_TA_W_CUR=0 _ZSH_PULSE_TA_W_NMATCHES=0 _ZSH_PULSE_TA_W_PARTIAL=0
 
@@ -780,7 +802,11 @@ if (( has_autocomplete )); then
           fi
         }
         if (( _zpl_aborted )); then
-          if [[ -r $req_file ]]; then
+          if (( use_ipc )); then
+            if zsh-pulse-complete --ta-req-has-newer="${last_done_gen:-0}" 2>/dev/null; then
+              _zpl_have_pending=1
+            fi
+          elif [[ -r $req_file ]]; then
             local next_gen=""
             IFS= read -r -d '' next_gen < "$req_file" 2>/dev/null || true
             if [[ $next_gen == <-> && $next_gen != $last_done_gen ]]; then
@@ -811,16 +837,27 @@ if (( has_autocomplete )); then
         }
       fi
 
-      [[ -r $req_file ]] || continue
-      {
-        IFS= read -r -d '' w_gen
-        IFS= read -r -d '' w_pwd
-        IFS= read -r -d '' w_lines
-        IFS= read -r -d '' w_buflines
-        IFS= read -r -d '' w_cols
-        IFS= read -r -d '' w_cur
-        IFS= read -r -d '' w_buf
-      } < "$req_file" || continue
+      if (( use_ipc )); then
+        zsh-pulse-complete --ta-req-read 2>/dev/null || continue
+        w_gen=$_ZSH_PULSE_TA_REQ_FIELDS[1]
+        w_pwd=$_ZSH_PULSE_TA_REQ_FIELDS[2]
+        w_lines=$_ZSH_PULSE_TA_REQ_FIELDS[3]
+        w_buflines=$_ZSH_PULSE_TA_REQ_FIELDS[4]
+        w_cols=$_ZSH_PULSE_TA_REQ_FIELDS[5]
+        w_cur=$_ZSH_PULSE_TA_REQ_FIELDS[6]
+        w_buf=$_ZSH_PULSE_TA_REQ_FIELDS[7]
+      else
+        [[ -r $req_file ]] || continue
+        {
+          IFS= read -r -d '' w_gen
+          IFS= read -r -d '' w_pwd
+          IFS= read -r -d '' w_lines
+          IFS= read -r -d '' w_buflines
+          IFS= read -r -d '' w_cols
+          IFS= read -r -d '' w_cur
+          IFS= read -r -d '' w_buf
+        } < "$req_file" || continue
+      fi
 
       [[ $w_gen == <-> && $w_gen != $last_done_gen ]] || continue
       last_done_gen=$w_gen
@@ -839,7 +876,11 @@ if (( has_autocomplete )); then
       _ZSH_PULSE_TA_W_BUFLINES=${w_buflines:-1}
       _ZSH_PULSE_TA_W_NMATCHES=0
       _ZSH_PULSE_TA_W_PARTIAL=0
-      : > "$reply_tmp"
+      if (( use_ipc )); then
+        zsh-pulse-complete --ta-reply-reset 2>/dev/null || continue
+      else
+        { : > "$reply_tmp"; } 2>/dev/null || continue
+      fi
 
       local -i wd_pid=0
       _zpl_aborted=0
@@ -883,14 +924,18 @@ if (( has_autocomplete )); then
 
       stty -echo -opost 2>/dev/null
       if (( _zpl_aborted )); then
-        if (( _ZSH_PULSE_TA_HAS_ZF )); then
+        if (( use_ipc )); then
+          zsh-pulse-complete --ta-reply-reset 2>/dev/null || true
+        elif (( _ZSH_PULSE_TA_HAS_ZF )); then
           zf_rm -f -- "$reply_tmp" 2>/dev/null
         else
           command rm -f -- "$reply_tmp" 2>/dev/null
         fi
         print -r -- $'\n'"__ZPTA__:ABORT:${w_gen}"
       else
-        if (( _ZSH_PULSE_TA_HAS_ZF )); then
+        if (( use_ipc )); then
+          zsh-pulse-complete --ta-reply-commit 2>/dev/null || continue
+        elif (( _ZSH_PULSE_TA_HAS_ZF )); then
           zf_mv -f -- "$reply_tmp" "$reply_file" 2>/dev/null
         else
           command mv -f -- "$reply_tmp" "$reply_file" 2>/dev/null
@@ -898,9 +943,13 @@ if (( has_autocomplete )); then
         print -r -- $'\n'"__ZPTA__:OK:${w_gen}:${_ZSH_PULSE_TA_W_PARTIAL}:${_ZSH_PULSE_TA_W_NMATCHES}"
       fi
 
-      # Re-check req_file immediately: any wakeup line sent while `vared` was
-      # running may have been consumed by `vared` from the slave PTY.
-      if [[ -r $req_file ]]; then
+      # Re-check for a newer request immediately: any wakeup line sent while
+      # `vared` was running may have been consumed by `vared` from the slave PTY.
+      if (( use_ipc )); then
+        if zsh-pulse-complete --ta-req-has-newer="${last_done_gen:-0}" 2>/dev/null; then
+          _zpl_have_pending=1
+        fi
+      elif [[ -r $req_file ]]; then
         local next_gen=""
         IFS= read -r -d '' next_gen < "$req_file" 2>/dev/null || true
         if [[ $next_gen == <-> && $next_gen != $last_done_gen ]]; then
@@ -931,18 +980,32 @@ if (( has_autocomplete )); then
   }
 
   _zsh_pulse_typeahead_exit() {
+    (( ${_ZSH_PULSE_TA_IS_WORKER:-0} )) && return 0
     _zsh_pulse_typeahead_stop 1
   }
 
   _zsh_pulse_typeahead_start() {
     (( _ZSH_PULSE_TA_HAS_ASYNC )) || return 1
-    _zsh_pulse_typeahead_ensure_dir || return 1
     _zsh_pulse_typeahead_stop 0
+
+    if (( ! _ZSH_PULSE_TA_USE_IPC )) &&
+       [[ ${ZSH_PULSE_TA_IPC:-1} != 0 ]] &&
+       (( $+builtins[zsh-pulse-complete] )); then
+      if zsh-pulse-complete --ta-ipc-init 2>/dev/null && (( ${#_ZSH_PULSE_TA_IPC_FDS} == 2 )); then
+        _ZSH_PULSE_TA_USE_IPC=1
+        _ZSH_PULSE_TA_REPLY_FD=$_ZSH_PULSE_TA_IPC_FDS[2]
+      fi
+    fi
+
+    if (( ! _ZSH_PULSE_TA_USE_IPC )); then
+      _zsh_pulse_typeahead_ensure_dir || return 1
+    fi
 
     local REPLY=""
     zpty -b "$_ZSH_PULSE_TA_PTY" _zsh_pulse_typeahead_worker_loop \
-      "$_ZSH_PULSE_TA_REQ_FILE" "$_ZSH_PULSE_TA_REPLY_FILE" \
-      "$_ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS" "$_ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS" 2>/dev/null || return 1
+      "$_ZSH_PULSE_TYPEAHEAD_DEBOUNCE_MS" "$_ZSH_PULSE_TYPEAHEAD_TIMEOUT_MS" \
+      "$_ZSH_PULSE_TA_USE_IPC" "$_ZSH_PULSE_TA_REQ_FILE" "$_ZSH_PULSE_TA_REPLY_FILE" \
+      2>/dev/null || return 1
 
     if [[ -z $REPLY || $REPLY != <-> ]]; then
       zpty -d "$_ZSH_PULSE_TA_PTY" 2>/dev/null
@@ -980,7 +1043,9 @@ if (( has_autocomplete )); then
     setopt extendedglob noglob
 
     _ZSH_PULSE_TYPEAHEAD_VISIBLE=0
-    [[ -r $_ZSH_PULSE_TA_REPLY_FILE ]] || return 2
+    if (( ! _ZSH_PULSE_TA_USE_IPC )) && [[ ! -r $_ZSH_PULSE_TA_REPLY_FILE ]]; then
+      return 2
+    fi
 
     compstate[insert]=''
     compstate[old_list]=''
@@ -992,47 +1057,91 @@ if (( has_autocomplete )); then
     local -a rec_opts=() _zpl_disp=() _zpl_matches=()
     local -i k
 
-    {
-      while IFS= read -r -d '' tag; do
-        [[ $tag == REC ]] || break
-        rec_opts=()
-        _zpl_disp=()
-        _zpl_matches=()
+    if (( _ZSH_PULSE_TA_USE_IPC )); then
+      {
+        while IFS= read -r -d '' tag; do
+          [[ $tag == REC ]] || break
+          rec_opts=()
+          _zpl_disp=()
+          _zpl_matches=()
 
-        IFS= read -r -d '' n_opts || break
-        for (( k=1; k<=n_opts; k++ )); do
-          IFS= read -r -d '' tok || break 2
-          rec_opts+=( "$tok" )
-        done
+          IFS= read -r -d '' n_opts || break
+          for (( k=1; k<=n_opts; k++ )); do
+            IFS= read -r -d '' tok || break 2
+            rec_opts+=( "$tok" )
+          done
 
-        IFS= read -r -d '' disp_flag || break
-        IFS= read -r -d '' n_disp || break
-        for (( k=1; k<=n_disp; k++ )); do
-          IFS= read -r -d '' tok || break 2
-          _zpl_disp+=( "$tok" )
-        done
+          IFS= read -r -d '' disp_flag || break
+          IFS= read -r -d '' n_disp || break
+          for (( k=1; k<=n_disp; k++ )); do
+            IFS= read -r -d '' tok || break 2
+            _zpl_disp+=( "$tok" )
+          done
 
-        IFS= read -r -d '' n_matches || break
-        for (( k=1; k<=n_matches; k++ )); do
-          IFS= read -r -d '' tok || break 2
-          _zpl_matches+=( "$tok" )
-        done
+          IFS= read -r -d '' n_matches || break
+          for (( k=1; k<=n_matches; k++ )); do
+            IFS= read -r -d '' tok || break 2
+            _zpl_matches+=( "$tok" )
+          done
 
-        if [[ -n $disp_flag ]]; then
-          if (( n_matches > 0 )); then
-            builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp -- "${_zpl_matches[@]}"
+          if [[ -n $disp_flag ]]; then
+            if (( n_matches > 0 )); then
+              builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp -- "${_zpl_matches[@]}"
+            else
+              builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp
+            fi
           else
-            builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp
+            if (( n_matches > 0 )); then
+              builtin compadd "${rec_opts[@]}" -- "${_zpl_matches[@]}"
+            else
+              builtin compadd "${rec_opts[@]}"
+            fi
           fi
-        else
-          if (( n_matches > 0 )); then
-            builtin compadd "${rec_opts[@]}" -- "${_zpl_matches[@]}"
+        done
+      } <&$_ZSH_PULSE_TA_REPLY_FD
+    else
+      {
+        while IFS= read -r -d '' tag; do
+          [[ $tag == REC ]] || break
+          rec_opts=()
+          _zpl_disp=()
+          _zpl_matches=()
+
+          IFS= read -r -d '' n_opts || break
+          for (( k=1; k<=n_opts; k++ )); do
+            IFS= read -r -d '' tok || break 2
+            rec_opts+=( "$tok" )
+          done
+
+          IFS= read -r -d '' disp_flag || break
+          IFS= read -r -d '' n_disp || break
+          for (( k=1; k<=n_disp; k++ )); do
+            IFS= read -r -d '' tok || break 2
+            _zpl_disp+=( "$tok" )
+          done
+
+          IFS= read -r -d '' n_matches || break
+          for (( k=1; k<=n_matches; k++ )); do
+            IFS= read -r -d '' tok || break 2
+            _zpl_matches+=( "$tok" )
+          done
+
+          if [[ -n $disp_flag ]]; then
+            if (( n_matches > 0 )); then
+              builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp -- "${_zpl_matches[@]}"
+            else
+              builtin compadd "${rec_opts[@]}" "$disp_flag" _zpl_disp
+            fi
           else
-            builtin compadd "${rec_opts[@]}"
+            if (( n_matches > 0 )); then
+              builtin compadd "${rec_opts[@]}" -- "${_zpl_matches[@]}"
+            else
+              builtin compadd "${rec_opts[@]}"
+            fi
           fi
-        fi
-      done
-    } < "$_ZSH_PULSE_TA_REPLY_FILE"
+        done
+      } < "$_ZSH_PULSE_TA_REPLY_FILE"
+    fi
 
     if (( _ZSH_PULSE_TA_APPLY_PARTIAL )); then
       builtin compadd -J -last- -x '%F{0}%K{12}(MORE)%f%k'
@@ -1183,9 +1292,14 @@ if (( has_autocomplete )); then
         _ZSH_PULSE_TA_APPLY_PARTIAL=${r_partial:-0}
         # Populate Rust candidate cache from this worker reply for instant
         # sub-10us narrowing on subsequent characters in the same word.
-        if (( $+builtins[zsh-pulse-complete] )) && [[ -r $_ZSH_PULSE_TA_REPLY_FILE ]]; then
-          _zsh_pulse_typeahead_cache_ctx "$_ZSH_PULSE_TA_REQ_BUFFER"
-          zsh-pulse-complete --cache-store="$_ZSH_PULSE_TA_REPLY_FILE" 2>/dev/null || true
+        if (( $+builtins[zsh-pulse-complete] )); then
+          if (( _ZSH_PULSE_TA_USE_IPC )); then
+            _zsh_pulse_typeahead_cache_ctx "$_ZSH_PULSE_TA_REQ_BUFFER"
+            zsh-pulse-complete --ta-reply-store 2>/dev/null || true
+          elif [[ -r $_ZSH_PULSE_TA_REPLY_FILE ]]; then
+            _zsh_pulse_typeahead_cache_ctx "$_ZSH_PULSE_TA_REQ_BUFFER"
+            zsh-pulse-complete --cache-store="$_ZSH_PULSE_TA_REPLY_FILE" 2>/dev/null || true
+          fi
         fi
         local -a _saved_rh=( "${region_highlight[@]}" )
         _ZSH_PULSE_IN_TYPEAHEAD=1
@@ -1275,14 +1389,29 @@ if (( has_autocomplete )); then
       fi
     fi
 
-    local req_tmp="${_ZSH_PULSE_TA_REQ_FILE}.tmp"
-    printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' \
-      "$_ZSH_PULSE_TA_GEN" "$PWD" "${LINES:-24}" "${BUFFERLINES:-1}" \
-      "${COLUMNS:-80}" "${CURSOR:-0}" "$BUFFER" > "$req_tmp" 2>/dev/null || return 0
-    if (( _ZSH_PULSE_TA_HAS_ZF )); then
-      zf_mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+    if (( _ZSH_PULSE_TA_USE_IPC )); then
+      zsh-pulse-complete --ta-req-write 2>/dev/null || return 0
     else
-      command mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+      local req_tmp="${_ZSH_PULSE_TA_REQ_FILE}.tmp"
+      # Wrap in a brace group so Zsh redirects the inner `>` open error to /dev/null.
+      if ! {
+        printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' \
+          "$_ZSH_PULSE_TA_GEN" "$PWD" "${LINES:-24}" "${BUFFERLINES:-1}" \
+          "${COLUMNS:-80}" "${CURSOR:-0}" "$BUFFER" > "$req_tmp"
+      } 2>/dev/null; then
+        _zsh_pulse_typeahead_ensure_dir || return 0
+        req_tmp="${_ZSH_PULSE_TA_REQ_FILE}.tmp"
+        {
+          printf '%s\0%s\0%s\0%s\0%s\0%s\0%s\0' \
+            "$_ZSH_PULSE_TA_GEN" "$PWD" "${LINES:-24}" "${BUFFERLINES:-1}" \
+            "${COLUMNS:-80}" "${CURSOR:-0}" "$BUFFER" > "$req_tmp"
+        } 2>/dev/null || return 0
+      fi
+      if (( _ZSH_PULSE_TA_HAS_ZF )); then
+        zf_mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+      else
+        command mv -f -- "$req_tmp" "$_ZSH_PULSE_TA_REQ_FILE" 2>/dev/null || return 0
+      fi
     fi
 
     if (( _zpl_was_running && _ZSH_PULSE_TA_PID > 0 )); then
